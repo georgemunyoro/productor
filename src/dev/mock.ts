@@ -328,6 +328,8 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
   },
   mcp_login: () => new Promise((done) => setTimeout(done, 1500)),
   "plugin:dialog|confirm": () => true,
+  "plugin:app|version": () => "0.1.0",
+  "plugin:updater|check": () => null,
   "plugin:dialog|open": () => null,
   "plugin:notification|is_permission_granted": () => true,
 };

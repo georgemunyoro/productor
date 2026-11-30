@@ -1,8 +1,10 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
 import type { HealthCheck, Repo, StorageEntry } from "../types";
 import { useUi, type Theme } from "../ui";
+import { checkForUpdates } from "../updates";
 import { McpSettings } from "./McpSettings";
 import { SidebarToggle } from "./SidebarToggle";
 
@@ -112,6 +114,48 @@ function Health() {
   );
 }
 
+/** The running version, and a way to look for a newer one now. */
+function Updates() {
+  const [version, setVersion] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+  useEffect(() => {
+    getVersion().then(setVersion, () => {});
+  }, []);
+  const run = async () => {
+    setChecking(true);
+    setResult(null);
+    try {
+      const found = await checkForUpdates();
+      setResult(
+        found.kind === "latest"
+          ? "You have the latest version."
+          : found.kind === "offered"
+            ? `Productor ${found.version} is available.`
+            : null,
+      );
+    } catch (e) {
+      setResult(`Couldn't check for updates: ${e}`);
+    } finally {
+      setChecking(false);
+    }
+  };
+  return (
+    <section className="form">
+      <h2>Updates</h2>
+      <span className="hint">
+        {version ? `You have Productor ${version}. ` : ""}New versions are checked for when the app opens and every few hours.
+      </span>
+      {result && <span className="hint">{result}</span>}
+      <div className="form-actions">
+        <button className="button small" disabled={checking} onClick={run}>
+          {checking ? "Checking…" : "Check for updates"}
+        </button>
+      </div>
+    </section>
+  );
+}
+
 /** Disk used by each workspace, largest first, with a way to free it. */
 function Storage() {
   const [entries, setEntries] = useState<StorageEntry[] | null>(null);
@@ -188,6 +232,7 @@ export function SettingsView() {
       <div className="transcript">
         <div className="transcript-inner settings">
           <Health />
+          <Updates />
 
           <section className="form">
             <h2>Appearance</h2>

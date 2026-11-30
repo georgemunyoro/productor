@@ -11,31 +11,37 @@ const declined = new Set<string>();
 let asking = false;
 
 /**
- * Looks for a newer release on GitHub and offers to install it. Only release
- * builds do this: `pnpm tauri dev` and the browser mock never ask.
+ * Looks for a newer release on GitHub now and then, and offers to install
+ * it. Only release builds do this: `pnpm tauri dev` and the browser mock never
+ * ask by themselves, though Settings can still check on request.
  */
 export function watchForUpdates() {
   if (import.meta.env.DEV) return;
-  void lookForUpdate();
-  setInterval(() => void lookForUpdate(), INTERVAL);
+  const quietly = () => void checkForUpdates({ quiet: true }).catch(() => {});
+  quietly();
+  setInterval(quietly, INTERVAL);
 }
 
-async function lookForUpdate() {
-  if (asking) return;
-  let update: Update | null;
-  try {
-    update = await check();
-  } catch {
-    // Offline, or GitHub is unreachable: try again next time.
-    return;
-  }
-  if (!update || declined.has(update.version)) return;
+/** What a check found: nothing newer, or the version that was offered. */
+export type CheckResult = { kind: "latest" } | { kind: "offered"; version: string } | { kind: "busy" };
+
+/**
+ * Checks GitHub for a newer release and, if there is one, asks whether to
+ * install it. A `quiet` check doesn't ask again about a version the user put
+ * off. Failures (offline, GitHub unreachable) are thrown to the caller.
+ */
+export async function checkForUpdates({ quiet = false } = {}): Promise<CheckResult> {
+  if (asking) return { kind: "busy" };
+  const update = await check();
+  if (!update) return { kind: "latest" };
+  if (quiet && declined.has(update.version)) return { kind: "offered", version: update.version };
   asking = true;
   try {
     await offer(update);
   } finally {
     asking = false;
   }
+  return { kind: "offered", version: update.version };
 }
 
 async function offer(update: Update) {
