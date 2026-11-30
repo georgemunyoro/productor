@@ -1,0 +1,8 @@
+{
+  // The landing page at productor.app: static files served by Cloudflare.
+  // Deploy with `npx wrangler deploy` from this directory.
+  "name": "productor-site",
+  "compatibility_date": "2026-09-01",
+  "assets": { "directory": "." },
+  "routes": [{ "pattern": "productor.app", "custom_domain": true }]
+}

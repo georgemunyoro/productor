@@ -1,0 +1,842 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Productor: one branch and one agent per task</title>
+<meta name="description" content="Productor is a free, open source Mac app for Claude Code and Codex. Every task gets its own git worktree and its own agent. You review what comes back and decide what ships.">
+<meta property="og:title" content="Productor">
+<meta property="og:description" content="One branch and one agent per task. A free, open source Mac app for Claude Code and Codex.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://productor.app/">
+<meta property="og:image" content="https://productor.app/img/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#1d1240">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Overpass+Mono:wght@400;600&family=Overpass:ital,wght@0,300..900;1,400&display=swap" rel="stylesheet">
+<style>
+  /*
+   * The page is drawn as a branch map. `main` runs across the top; each task
+   * splits off it as a coloured line with an agent at its head. The colours are
+   * the app's repository tags, and each feature section keeps the colour of the
+   * branch in the hero that it explains.
+   */
+  :root {
+    color-scheme: light dark;
+    --night: #1d1240;
+    --night-ink: #f3f0ff;
+    --night-muted: #b8aedd;
+    --paper: #fbfaff;
+    --sheet: #f2effb;
+    --ink: #1c1a24;
+    --muted: #605b6e;
+    --rule: rgba(40, 20, 90, 0.12);
+    --grape: #6a3cf0;
+    --coral: #ff5a36;
+    --sun: #ffc93c;
+    --leaf: #17b56c;
+    --sky: #2f7bff;
+    --shadow: 40, 20, 90;
+    --mono: "Overpass Mono", ui-monospace, "SF Mono", Menlo, monospace;
+    --sans: "Overpass", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    --track: 6px;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --paper: #141119;
+      --sheet: #1c1824;
+      --ink: #efecf6;
+      --muted: #a7a1b6;
+      --rule: rgba(220, 210, 255, 0.12);
+      --grape: #a588ff;
+      --leaf: #3fd88f;
+      --sky: #6aa1ff;
+      --coral: #ff7a5c;
+      --shadow: 0, 0, 0;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --paper: #141119;
+    --sheet: #1c1824;
+    --ink: #efecf6;
+    --muted: #a7a1b6;
+    --rule: rgba(220, 210, 255, 0.12);
+    --grape: #a588ff;
+    --leaf: #3fd88f;
+    --sky: #6aa1ff;
+    --coral: #ff7a5c;
+    --shadow: 0, 0, 0;
+  }
+
+  * { box-sizing: border-box; }
+
+  html { scroll-behavior: smooth; }
+
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 400 1.125rem/1.6 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  a { color: inherit; }
+
+  :focus-visible {
+    outline: 3px solid var(--sun);
+    outline-offset: 3px;
+    border-radius: 4px;
+  }
+
+  .wrap {
+    width: min(76rem, 100% - 3rem);
+    margin-inline: auto;
+  }
+
+  h1, h2, h3 { margin: 0; text-wrap: balance; }
+  p { margin: 0; text-wrap: pretty; }
+
+  h2 {
+    font-size: clamp(2rem, 1.3rem + 2.4vw, 3.1rem);
+    font-weight: 800;
+    line-height: 1.04;
+    letter-spacing: -0.03em;
+  }
+
+  h3 { font-size: 1.15rem; font-weight: 700; line-height: 1.3; }
+
+  code, .mono { font-family: var(--mono); }
+
+  code {
+    padding: 0.05em 0.35em;
+    border-radius: 4px;
+    background: var(--sheet);
+    font-size: 0.85em;
+  }
+
+  .button {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.85rem 1.4rem 0.75rem;
+    border-radius: 999px;
+    background: var(--sun);
+    color: #1c1a24;
+    font-weight: 750;
+    font-size: 1.05rem;
+    text-decoration: none;
+    box-shadow: 0 0 0 0 rgba(255, 201, 60, 0.5);
+    transition: box-shadow 0.2s, transform 0.2s;
+  }
+
+  .button:hover { box-shadow: 0 0 0 6px rgba(255, 201, 60, 0.28); }
+  .button:active { transform: scale(0.97); }
+  .button svg { width: 1.15em; height: 1.15em; margin-top: -0.12em; }
+
+  /* ---------- Hero ---------- */
+
+  .hero {
+    background: var(--night);
+    color: var(--night-ink);
+    padding-bottom: 15rem;
+    overflow: hidden;
+  }
+
+  .top {
+    display: flex;
+    align-items: center;
+    gap: 2rem;
+    padding-block: 1.4rem;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-right: auto;
+    font-weight: 800;
+    font-size: 1.2rem;
+    letter-spacing: -0.02em;
+    text-decoration: none;
+  }
+
+  .brand img { width: 34px; height: 34px; margin: -2px; }
+
+  .top nav { display: flex; gap: 1.75rem; }
+
+  .top nav a {
+    color: var(--night-muted);
+    font-size: 1rem;
+    text-decoration: none;
+  }
+
+  .top nav a:hover { color: var(--night-ink); }
+
+  .hero h1 {
+    max-width: 14ch;
+    margin-top: clamp(2.5rem, 7vw, 5.5rem);
+    font-size: clamp(2.8rem, 1rem + 6vw, 6rem);
+    font-weight: 850;
+    line-height: 0.96;
+    letter-spacing: -0.045em;
+  }
+
+  .intro {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    justify-content: space-between;
+    gap: 1.5rem 3rem;
+    margin-top: 2rem;
+  }
+
+  .intro p {
+    max-width: 36rem;
+    font-size: 1.25rem;
+    font-weight: 300;
+    line-height: 1.5;
+    color: var(--night-muted);
+  }
+
+  .intro p strong { color: var(--night-ink); font-weight: 500; }
+
+  .get { display: grid; justify-items: start; gap: 0.7rem; }
+  .get small { color: var(--night-muted); font-size: 0.9rem; }
+  .get small a { color: var(--night-ink); text-underline-offset: 0.2em; }
+
+  /* ---------- The branch map ---------- */
+
+  .map {
+    --row: 4.5rem;
+    position: relative;
+    margin: 4.5rem 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  /* `main`, the line every branch leaves from. */
+  .trunk {
+    position: relative;
+    height: var(--row);
+  }
+
+  .trunk::before {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: -50vw;
+    right: -50vw;
+    height: var(--track);
+    margin-top: calc(var(--track) / -2);
+    background: var(--night-ink);
+    opacity: 0.9;
+  }
+
+  .trunk span {
+    position: absolute;
+    left: 0;
+    bottom: calc(50% + 0.6rem);
+    font: 600 0.95rem var(--mono);
+    color: var(--night-ink);
+  }
+
+  /*
+   * A branch: a curve down from main, a straight run, and a station where its
+   * agent has got to. Deeper rows leave main further left, so no line crosses
+   * another.
+   */
+  .branch {
+    --from: 20%;
+    --to: 45%;
+    --bend: 1.75rem;
+    position: relative;
+    height: var(--row);
+  }
+
+  .branch::before {
+    content: "";
+    position: absolute;
+    left: var(--from);
+    bottom: calc(50% - var(--track) / 2);
+    width: var(--bend);
+    height: calc(var(--depth) * var(--row) + var(--track) / 2);
+    border: var(--track) solid var(--line);
+    border-top: 0;
+    border-right: 0;
+    border-bottom-left-radius: var(--bend);
+    transform-origin: top;
+    animation: drop 0.5s calc(var(--depth) * 0.14s) cubic-bezier(0.5, 0, 0.6, 1) backwards;
+  }
+
+  .branch::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: calc(var(--from) + var(--bend) - 1px);
+    width: calc(var(--to) - var(--from) - var(--bend));
+    height: var(--track);
+    margin-top: calc(var(--track) / -2);
+    background: var(--line);
+    transform-origin: left;
+    animation: run 1.1s calc(0.45s + var(--depth) * 0.14s) cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+  }
+
+  .station {
+    position: absolute;
+    top: 50%;
+    left: var(--to);
+    width: 1.5rem;
+    height: 1.5rem;
+    margin: -0.75rem 0 0 -0.75rem;
+    border-radius: 50%;
+    background: var(--night);
+    border: var(--track) solid var(--line);
+    z-index: 1;
+    animation: pop 0.4s calc(1.4s + var(--depth) * 0.14s) cubic-bezier(0.3, 1.6, 0.6, 1) backwards;
+  }
+
+  /* An agent waiting for you pulses, the one thing on the page that keeps moving. */
+  .branch.waiting .station::after {
+    content: "";
+    position: absolute;
+    inset: -0.65rem;
+    border-radius: 50%;
+    border: 2px solid var(--line);
+    animation: ping 2s 2.4s infinite;
+    opacity: 0;
+  }
+
+  .label {
+    position: absolute;
+    top: 50%;
+    left: calc(var(--to) + 1.6rem);
+    right: 0;
+    transform: translateY(-50%);
+    line-height: 1.25;
+    animation: appear 0.5s calc(1.6s + var(--depth) * 0.14s) backwards;
+  }
+
+  .label b { font-weight: 700; font-size: 1.05rem; }
+
+  .label .mono {
+    margin-left: 0.5rem;
+    font-size: 0.85rem;
+    color: var(--line);
+  }
+
+  .label span:last-child {
+    display: block;
+    margin-top: 0.15rem;
+    color: var(--night-muted);
+    font-size: 0.95rem;
+  }
+
+  .branch:nth-child(2) { --depth: 1; --line: #ff6a48; --from: 30%; --to: 46%; }
+  .branch:nth-child(3) { --depth: 2; --line: #ffc93c; --from: 22%; --to: 38%; }
+  .branch:nth-child(4) { --depth: 3; --line: #34d98c; --from: 14%; --to: 52%; }
+  .branch:nth-child(5) { --depth: 4; --line: #5f9bff; --from: 6%; --to: 26%; }
+
+  @keyframes drop { from { transform: scaleY(0); } }
+  @keyframes run { from { transform: scaleX(0); } }
+  @keyframes pop { from { transform: scale(0); } }
+  @keyframes appear { from { opacity: 0; } }
+  @keyframes ping {
+    0% { transform: scale(0.6); opacity: 0.9; }
+    70%, 100% { transform: scale(1.5); opacity: 0; }
+  }
+
+  /* ---------- Screens ---------- */
+
+  .screen {
+    margin: 0;
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--paper);
+    box-shadow:
+      0 0 0 1px var(--rule),
+      0 2px 4px rgba(var(--shadow), 0.06),
+      0 30px 70px -30px rgba(var(--shadow), 0.45);
+  }
+
+  figure { margin: 0; }
+  .screen img { display: block; width: 100%; height: auto; }
+
+  .lead-screen {
+    position: relative;
+    margin-top: -12rem;
+  }
+
+  figcaption {
+    margin-top: 0.9rem;
+    color: var(--muted);
+    font-size: 0.95rem;
+  }
+
+  /* ---------- Sections ---------- */
+
+  .chapter { padding-block: 7rem 0; }
+
+  /* Each section opens on a stub of the branch it describes. */
+  .stub {
+    display: block;
+    width: 4.5rem;
+    height: 1.4rem;
+    margin-bottom: 1.6rem;
+    border: var(--track) solid var(--line);
+    border-top: 0;
+    border-right: 0;
+    border-bottom-left-radius: 1.4rem;
+    position: relative;
+  }
+
+  .stub::after {
+    content: "";
+    position: absolute;
+    left: calc(100% - 0.15rem);
+    bottom: calc(var(--track) / -2 - 0.65rem);
+    width: 1.3rem;
+    height: 1.3rem;
+    border-radius: 50%;
+    border: var(--track) solid var(--line);
+    background: var(--paper);
+  }
+
+  .coral { --line: var(--coral); }
+  .sun { --line: var(--sun); }
+  .leaf { --line: var(--leaf); }
+  .sky { --line: var(--sky); }
+  .grape { --line: var(--grape); }
+
+  .text {
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+    gap: 2rem 5rem;
+    align-items: start;
+  }
+
+  .text > div > p { color: var(--muted); max-width: 34rem; }
+
+  .text ul {
+    margin: 1.5rem 0 0;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 0.8rem;
+    max-width: 34rem;
+  }
+
+  .text li {
+    position: relative;
+    padding-left: 1.75rem;
+  }
+
+  .text li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0.55em;
+    width: 0.55rem;
+    height: 0.55rem;
+    border-radius: 50%;
+    border: 3px solid var(--line);
+  }
+
+  .pair {
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+    gap: 2.5rem;
+    align-items: start;
+    margin-top: 4rem;
+  }
+
+  .wide { margin-top: 4rem; }
+
+  /* ---------- Also ---------- */
+
+  .also dl {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2.5rem 3rem;
+    margin: 3.5rem 0 0;
+    padding-top: 2.5rem;
+    border-top: 1px solid var(--rule);
+  }
+
+  .also dt { font-weight: 700; font-size: 1.1rem; }
+  .also dd { margin: 0.35rem 0 0; color: var(--muted); font-size: 1rem; }
+
+  /* ---------- Yours ---------- */
+
+  .yours {
+    margin-top: 7rem;
+    padding-block: 5.5rem;
+    background: var(--sheet);
+  }
+
+  .yours h2 { max-width: 16ch; }
+
+  .yours .columns {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2.5rem 3rem;
+    margin-top: 3rem;
+  }
+
+  .yours .columns p { margin-top: 0.5rem; color: var(--muted); font-size: 1rem; }
+
+  /* ---------- Questions ---------- */
+
+  .questions {
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+    gap: 2rem 5rem;
+    padding-block: 6rem;
+  }
+
+  details { border-top: 1px solid var(--rule); }
+  details:last-child { border-bottom: 1px solid var(--rule); }
+
+  summary {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding: 1.15rem 0 1rem;
+    font-weight: 700;
+    cursor: pointer;
+    list-style: none;
+  }
+
+  summary::-webkit-details-marker { display: none; }
+
+  summary::after {
+    content: "";
+    flex: none;
+    width: 0.8rem;
+    height: 0.8rem;
+    border-radius: 50%;
+    border: 3px solid var(--grape);
+    transition: background 0.2s;
+  }
+
+  details[open] summary::after { background: var(--grape); }
+
+  details p { padding-bottom: 1.3rem; color: var(--muted); max-width: 38rem; }
+
+  details a { text-underline-offset: 0.2em; }
+
+  /* ---------- Close: every branch comes home to main ---------- */
+
+  .close {
+    background: var(--night);
+    color: var(--night-ink);
+    padding-block: 5rem 2rem;
+    overflow: hidden;
+  }
+
+  .merge {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-height: 14rem;
+  }
+
+  .close-text {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    justify-content: space-between;
+    gap: 2rem;
+    margin-top: 3rem;
+  }
+
+  .close h2 { max-width: 13ch; font-size: clamp(2.4rem, 1.2rem + 4vw, 4.5rem); font-weight: 850; letter-spacing: -0.04em; line-height: 0.98; }
+  .close p { margin-top: 1rem; color: var(--night-muted); font-weight: 300; font-size: 1.2rem; }
+
+  footer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.75rem;
+    margin-top: 5rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid rgba(220, 210, 255, 0.16);
+    color: var(--night-muted);
+    font-size: 0.95rem;
+  }
+
+  footer span { margin-right: auto; }
+  footer a { text-decoration: none; }
+  footer a:hover { color: var(--night-ink); }
+
+  /* ---------- Narrow screens ---------- */
+
+  @media (max-width: 900px) {
+    .text, .questions { grid-template-columns: minmax(0, 1fr); }
+    .pair { grid-template-columns: minmax(0, 1fr); }
+    .also dl, .yours .columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .top nav { display: none; }
+    .chapter { padding-top: 5rem; }
+  }
+
+  @media (max-width: 720px) {
+    .map { --row: 5rem; }
+    /* Short runs, so the labels get the width. */
+    .branch:nth-child(2) { --from: 3.6rem; --to: 4.6rem; }
+    .branch:nth-child(3) { --from: 2.4rem; --to: 4.6rem; }
+    .branch:nth-child(4) { --from: 1.2rem; --to: 4.6rem; }
+    .branch:nth-child(5) { --from: 0rem; --to: 4.6rem; }
+    .branch { --bend: 0.9rem; }
+    .label b { display: block; }
+    .label .mono { margin-left: 0; }
+    .trunk span { left: auto; right: 0; }
+    .hero { padding-bottom: 8rem; }
+    .lead-screen { margin-top: -6rem; }
+  }
+
+  @media (max-width: 560px) {
+    body { font-size: 1.05rem; }
+    .wrap { width: calc(100% - 2rem); }
+    .also dl, .yours .columns { grid-template-columns: minmax(0, 1fr); }
+    .label span:last-child { font-size: 0.9rem; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="top">
+      <a class="brand" href="/"><img src="favicon.svg" alt="">Productor</a>
+      <nav aria-label="Sections">
+        <a href="#workspaces">Workspaces</a>
+        <a href="#reviews">Reviews</a>
+        <a href="#pull-requests">Pull requests</a>
+        <a href="#questions">Questions</a>
+      </nav>
+    </div>
+
+    <h1>One branch and one agent for every task.</h1>
+
+    <div class="intro">
+      <p><strong>Productor is a Mac app for Claude Code and Codex.</strong> Each task you start gets its own git worktree, so several agents can work at once without touching each other or your checkout. You read what comes back and decide what ships.</p>
+      <div class="get">
+        <a class="button" href="https://github.com/georgemunyoro/productor/releases/latest"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5v9M4.25 7 8 10.75 11.75 7M2 14.25h12"/></svg>Download for Mac</a>
+        <small>Free and open source, for Apple silicon Macs. <a href="https://github.com/georgemunyoro/productor">Source on GitHub</a></small>
+      </div>
+    </div>
+
+    <ol class="map" aria-label="Four tasks in progress at once">
+      <li class="trunk" aria-hidden="true"><span>main</span></li>
+      <li class="branch waiting">
+        <i class="station"></i>
+        <div class="label"><b>Fix the login redirect</b><span class="mono">you/havana</span><span>Wants to push. Waiting for you.</span></div>
+      </li>
+      <li class="branch">
+        <i class="station"></i>
+        <div class="label"><b>Cache the reports query</b><span class="mono">you/lisbon</span><span>Working</span></div>
+      </li>
+      <li class="branch">
+        <i class="station"></i>
+        <div class="label"><b>Review #105800</b><span class="mono">read-only</span><span>Review ready, one blocker found</span></div>
+      </li>
+      <li class="branch">
+        <i class="station"></i>
+        <div class="label"><b>Upgrade the test runner</b><span class="mono">you/nairobi</span><span>CI failed, fixing it</span></div>
+      </li>
+    </ol>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <figure class="screen lead-screen">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="img/workspace-dark.webp 1600w, img/workspace-dark@2x.webp 3200w" sizes="(max-width: 1264px) calc(100vw - 2rem), 1216px">
+        <img src="img/workspace-light.webp" srcset="img/workspace-light.webp 1600w, img/workspace-light@2x.webp 3200w" sizes="(max-width: 1264px) calc(100vw - 2rem), 1216px" width="1600" height="1000" alt="The Productor window: workspaces and their chats in the sidebar, an agent asking to push its fix, and the diff with review threads alongside.">
+      </picture>
+    </figure>
+  </div>
+
+  <section class="wrap chapter coral" id="workspaces">
+    <div class="text">
+      <div>
+        <i class="stub" aria-hidden="true"></i>
+        <h2>A workspace is a branch with an agent in it.</h2>
+      </div>
+      <div>
+        <p>Start one and Productor makes a git worktree on a fresh branch and puts Claude Code or Codex in it. The agent works freely inside that folder. Your main checkout isn't touched.</p>
+        <ul>
+          <li>Read the diff and comment on lines. Your comments go back to the agent as one review.</li>
+          <li>Keep several chats in a workspace. Finish the ones you're done with and they stay searchable.</li>
+          <li>Fork from the end of any turn, with the code exactly as it was then.</li>
+          <li>Open a terminal in the worktree, or start your dev server with one click.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap chapter leaf" id="reviews">
+    <div class="text">
+      <div>
+        <i class="stub" aria-hidden="true"></i>
+        <h2>Review pull requests the way you already do.</h2>
+      </div>
+      <div>
+        <p>The inbox lists every pull request waiting on you or your team. Write your review rules once, something like “blockers only, approve if none”, and every agent review follows them. To review something that isn't in the inbox, press <code>⌘R</code> and paste a pull request or a Slack thread.</p>
+        <ul>
+          <li>Findings come back one by one. Ask about any of them, or leave it out.</li>
+          <li>You choose what goes to GitHub and post it in one click, as a draft or a full review.</li>
+          <li>Want to run the code? Promote the review to a workspace with the branch checked out.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="pair">
+      <figure>
+        <div class="screen">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="img/inbox-dark.webp 1049w, img/inbox-dark@2x.webp 2098w" sizes="(max-width: 900px) calc(100vw - 2rem), 640px">
+            <img src="img/inbox-light.webp" srcset="img/inbox-light.webp 1049w, img/inbox-light@2x.webp 2098w" sizes="(max-width: 900px) calc(100vw - 2rem), 640px" width="1049" height="700" loading="lazy" alt="The inbox: pull requests waiting for review, one with the agent's summary of what it changes.">
+          </picture>
+        </div>
+        <figcaption>The inbox, with one review finished and another under way.</figcaption>
+      </figure>
+      <figure>
+        <div class="screen">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="img/review-dark.webp 950w, img/review-dark@2x.webp 1900w" sizes="(max-width: 900px) calc(100vw - 2rem), 576px">
+            <img src="img/review-light.webp" srcset="img/review-light.webp 950w, img/review-light@2x.webp 1900w" sizes="(max-width: 900px) calc(100vw - 2rem), 576px" width="950" height="940" loading="lazy" alt="A finished review: findings with a file and line each, and the one comment chosen for GitHub ready to post as a draft review.">
+          </picture>
+        </div>
+        <figcaption>A finished review. Only the comment you keep goes to GitHub.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="wrap chapter sky" id="pull-requests">
+    <div class="text">
+      <div>
+        <i class="stub" aria-hidden="true"></i>
+        <h2>Your own pull requests, looked after.</h2>
+      </div>
+      <div>
+        <p>Each workspace shows where its pull request stands: CI, reviews, unresolved threads and conflicts. Open any pull request you already have as a workspace and the same applies.</p>
+        <ul>
+          <li>CI failed? The agent reads the logs, fixes the cause and runs the tests.</li>
+          <li>Review comments? It makes the change and drafts a reply for you to edit or send.</li>
+          <li>Conflicts? It merges the base branch and resolves them.</li>
+          <li>Turn on Auto and it starts on all of this by itself.</li>
+        </ul>
+      </div>
+    </div>
+    <figure class="wide">
+      <div class="screen">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="img/pulls-dark.webp 1349w, img/pulls-dark@2x.webp 2698w" sizes="(max-width: 1264px) calc(100vw - 2rem), 1216px">
+          <img src="img/pulls-light.webp" srcset="img/pulls-light.webp 1349w, img/pulls-light@2x.webp 2698w" sizes="(max-width: 1264px) calc(100vw - 2rem), 1216px" width="1349" height="600" loading="lazy" alt="A workspace whose pull request has failing CI and two unresolved threads, with a reply the agent drafted for a reviewer's question.">
+        </picture>
+      </div>
+      <figcaption>Failing CI and two open threads, with a reply already drafted for one of them.</figcaption>
+    </figure>
+  </section>
+
+  <section class="wrap chapter also grape">
+    <i class="stub" aria-hidden="true"></i>
+    <h2>Also in the app.</h2>
+    <dl>
+      <div><dt>Quick chats</dt><dd>Ask about a repository without making a workspace. Reads run straight away; anything that changes something asks first.</dd></div>
+      <div><dt>Search every chat</dt><dd>Agents can search your earlier conversations, so “what did we decide about this” has an answer.</dd></div>
+      <div><dt>Explainer videos</dt><dd>Ask for a short narrated video of a change and it plays in the chat.</dd></div>
+      <div><dt>Groups</dt><dd>Collect related workspaces, send one prompt to all of them, and merge their pull requests together.</dd></div>
+      <div><dt>Setup scripts</dt><dd>Install dependencies and copy your env files into every new workspace.</dd></div>
+      <div><dt>Plans and questions</dt><dd>Have the agent propose a plan first. When it needs a decision, it asks and waits.</dd></div>
+    </dl>
+  </section>
+
+  <section class="yours">
+    <div class="wrap">
+      <h2>It runs on your Mac, with your logins.</h2>
+      <div class="columns">
+        <div>
+          <h3>No Productor servers</h3>
+          <p>The app talks to git, to the agents' command-line tools and to GitHub's. There's no Productor account, and nothing of yours is stored anywhere but your disk.</p>
+        </div>
+        <div>
+          <h3>Free and open source</h3>
+          <p>Productor costs nothing and its source is public under the MIT licence. Agents run through the Claude Code or Codex login you already have, on the plan you already pay for.</p>
+        </div>
+        <div>
+          <h3>You decide what leaves</h3>
+          <p>Pushes, merges and GitHub comments wait for your OK. If you'd rather not be asked, Full auto in Settings turns the prompts off.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap questions" id="questions">
+    <h2>Questions.</h2>
+    <div>
+      <details>
+        <summary>What do I need to run it?</summary>
+        <p>A Mac with Apple silicon, git, and Claude Code or Codex installed and logged in. The inbox and pull request features also need the GitHub command-line tool, logged in.</p>
+      </details>
+      <details>
+        <summary>Where does my code go?</summary>
+        <p>Nowhere new. Productor keeps everything on your Mac. The agents send what they'd send if you ran them yourself in a terminal, to the same providers, under the same terms.</p>
+      </details>
+      <details>
+        <summary>Can an agent push or merge without me?</summary>
+        <p>Claude asks before it pushes, merges or comments on GitHub, unless you let a workspace push to its own branch freely or turn on Full auto. Codex chats in a workspace run without asking, so use Claude where you want the prompts.</p>
+      </details>
+      <details>
+        <summary>Does it work with GitLab or Bitbucket?</summary>
+        <p>Workspaces, chats, diffs and terminals work with any git repository. The inbox and pull request features are GitHub only for now.</p>
+      </details>
+      <details>
+        <summary>What does it cost?</summary>
+        <p>Nothing, and it'll stay that way. The only thing you pay for is the Claude Code or Codex plan you already use.</p>
+      </details>
+      <details>
+        <summary>How do I get it?</summary>
+        <p>Download the <code>.dmg</code> from the <a href="https://github.com/georgemunyoro/productor/releases/latest">latest release</a>, open it and drag Productor to Applications. When a new version is out, the app offers to install it. If you'd rather build it yourself, clone <a href="https://github.com/georgemunyoro/productor">the repository</a> and run <code>pnpm install</code> and <code>pnpm tauri build</code>.</p>
+      </details>
+    </div>
+  </section>
+</main>
+
+<section class="close">
+  <div class="wrap">
+    <svg class="merge" viewBox="0 0 1200 220" preserveAspectRatio="xMidYMid meet" fill="none" stroke-width="6" stroke-linecap="round" aria-hidden="true">
+      <path d="M0 40 H520 C600 40 620 170 700 170" stroke="#ff6a48"/>
+      <path d="M0 80 H480 C560 80 590 170 680 170" stroke="#ffc93c"/>
+      <path d="M0 120 H440 C520 120 560 170 660 170" stroke="#34d98c"/>
+      <path d="M0 150 H400 C480 150 530 170 640 170" stroke="#5f9bff"/>
+      <path d="M0 196 H360 C440 196 500 170 620 170 H1200" stroke="#f3f0ff" stroke-opacity="0.9"/>
+      <circle cx="1100" cy="170" r="13" fill="#1d1240" stroke="#f3f0ff"/>
+    </svg>
+    <div class="close-text">
+      <div>
+        <h2>Bring it all back to main.</h2>
+        <p>Free, open source, and it updates itself.</p>
+      </div>
+      <a class="button" href="https://github.com/georgemunyoro/productor/releases/latest"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5v9M4.25 7 8 10.75 11.75 7M2 14.25h12"/></svg>Download for Mac</a>
+    </div>
+    <footer>
+      <span>© 2026 Productor</span>
+      <a href="https://github.com/georgemunyoro/productor">Source on GitHub</a>
+      <a href="https://github.com/georgemunyoro/productor/issues">Report a problem</a>
+    </footer>
+  </div>
+</section>
+
+</body>
+</html>
