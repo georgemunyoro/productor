@@ -377,7 +377,8 @@ export function SettingsView() {
 const TRIAGE_DEFAULT = `Review now: asked of me by name and small enough to get through quickly, re-requests after I already reviewed, or anything someone is blocked on (a fix for something broken, a hotfix, a release, a pull request others are stacked on).
 Review today: ordinary features and fixes asked of me or my team that are ready for review.
 Can wait: big or exploratory changes and refactors no one is waiting on, and team requests others on the team are likely to pick up.
-Probably skip: drafts, failing checks or merge conflicts (the author has work to do first), already approved by someone else on a team request, and bot dependency bumps.`;
+Probably skip: drafts, failing checks or merge conflicts (the author has work to do first), already approved by someone else on a team request, and bot dependency bumps.
+When I was only asked because my team owns a small part of a change someone else has already approved, judge priority and effort on that part alone.`;
 
 /** How the user wants pull requests reviewed. Saved when the box loses focus. */
 function ReviewRules() {

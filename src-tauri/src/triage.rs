@@ -26,7 +26,9 @@ Review today: ordinary features and fixes asked of me or my team that are ready 
 Can wait: big or exploratory changes and refactors no one is waiting on, and team requests others on the team \
 are likely to pick up.\n\
 Probably skip: drafts, failing checks or merge conflicts (the author has work to do first), already approved \
-by someone else on a team request, and bot dependency bumps.";
+by someone else on a team request, and bot dependency bumps.\n\
+When I was only asked because my team owns a small part of a change someone else has already approved, judge \
+priority and effort on that part alone.";
 
 /// How many pull requests are read at once.
 const AT_ONCE: usize = 4;
@@ -160,10 +162,15 @@ async fn gather(item: &InboxItem, me: &str) -> Result<String, String> {
     // A diff too big for GitHub to serve is not worth failing over; the
     // file list still shows the shape of the change.
     let diff = gh_text(&["pr", "diff", &number, "--repo", &item.repo]).await.unwrap_or_else(|e| format!("(diff unavailable: {e})"));
-    Ok(describe(item, &pr, &diff, me))
+    let files: Vec<String> = pr["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str().map(String::from)).collect();
+    let author = pr["author"]["login"].as_str().unwrap_or(&item.author);
+    let ownership = crate::ownership::compute(&item.repo, pr["baseRefName"].as_str().unwrap_or(""), author, &files, &pr["latestReviews"])
+        .await
+        .map(|o| o.facts());
+    Ok(describe(item, &pr, &diff, me, ownership.as_deref()))
 }
 
-fn describe(item: &InboxItem, pr: &Value, diff: &str, me: &str) -> String {
+fn describe(item: &InboxItem, pr: &Value, diff: &str, me: &str, ownership: Option<&str>) -> String {
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
     let mut out = String::new();
     let mut line = |s: String| {
@@ -212,6 +219,9 @@ fn describe(item: &InboxItem, pr: &Value, diff: &str, me: &str) -> String {
         line(format!("Latest reviews: {}", reviews.join(", ")));
     }
     line(format!("Checks: {}", checks(&pr["statusCheckRollup"])));
+    if let Some(ownership) = ownership {
+        line(ownership.to_string());
+    }
     let comments = pr["comments"].as_array().map_or(0, Vec::len);
     if comments > 0 {
         line(format!("Conversation comments: {comments}"));
@@ -321,7 +331,7 @@ impl IfEmpty for String {
     }
 }
 
-async fn gh_output(args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) async fn gh_output(args: &[&str]) -> Result<Vec<u8>, String> {
     let mut command = tokio::process::Command::new("gh");
     command.args(args).current_dir(std::env::temp_dir()).kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(60), command.output())
@@ -334,7 +344,7 @@ async fn gh_output(args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
-async fn gh_json(args: &[&str]) -> Result<Value, String> {
+pub(crate) async fn gh_json(args: &[&str]) -> Result<Value, String> {
     serde_json::from_slice(&gh_output(args).await?).map_err(|e| e.to_string())
 }
 
@@ -410,8 +420,8 @@ mod tests {
         });
         let mut it = item(None);
         it.teams = vec!["hogql".into()];
-        let text = describe(&it, &pr, &"x".repeat(DIFF_CHARS + 10), "george");
-        for wanted in ["o/r #7 \"Fix login\"", "Author: ann", "is: george", "team(s) hogql", "Draft: yes", "Labels: bug", "+20 -3 across 1 files", "bo approved", "auth.py (+20 -3)", "Fixes the loop.", "Diff (first"] {
+        let text = describe(&it, &pr, &"x".repeat(DIFF_CHARS + 10), "george", Some("Code ownership: only 1 of the 9 changed files."));
+        for wanted in ["o/r #7 \"Fix login\"", "Author: ann", "is: george", "team(s) hogql", "Draft: yes", "Labels: bug", "+20 -3 across 1 files", "bo approved", "only 1 of the 9", "auth.py (+20 -3)", "Fixes the loop.", "Diff (first"] {
             assert!(text.contains(wanted), "missing {wanted:?} in:\n{text}");
         }
     }

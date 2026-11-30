@@ -9,6 +9,7 @@ mod videos;
 pub(crate) mod history;
 mod inbox;
 mod mcp;
+mod ownership;
 mod pr;
 mod store;
 mod terminal;

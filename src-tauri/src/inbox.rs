@@ -307,7 +307,10 @@ pub async fn start_review<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Resu
     let _ = app.emit("inbox-changed", json!({ "notify": [] }));
 
     let settings = state.store.lock().unwrap().data.settings.clone();
-    let subject = crate::reviews::Subject::Pr { repo: &updated.repo, number: updated.number, title: &updated.title, url: &updated.url };
+    // Which of its files are the user's, so a review asked of them for a
+    // small part of a bigger change can keep to that part.
+    let context = crate::ownership::for_pr(&updated.repo, updated.number).await.map(|o| o.review_note()).unwrap_or_default();
+    let subject = crate::reviews::Subject::Pr { repo: &updated.repo, number: updated.number, title: &updated.title, url: &updated.url, context: &context };
     if let Err(e) = agent::send_message(app, &chat.id, &crate::reviews::prompt(&subject, &settings)) {
         finish(app, &chat.id, "failed", Some(e.clone()));
         return Err(e);

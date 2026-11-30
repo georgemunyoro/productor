@@ -48,7 +48,9 @@ fn rules(settings: &Settings) -> &str {
 /// What is being reviewed.
 pub enum Subject<'a> {
     /// One pull request.
-    Pr { repo: &'a str, number: i64, title: &'a str, url: &'a str },
+    /// `context` is what the app knows of why the user was asked, such as
+    /// which of its files they own; it may be empty.
+    Pr { repo: &'a str, number: i64, title: &'a str, url: &'a str, context: &'a str },
     /// A link to something that points at pull requests: a Slack thread, an
     /// issue, a doc.
     Link(&'a str),
@@ -57,8 +59,9 @@ pub enum Subject<'a> {
 /// The instructions for a review chat.
 pub fn prompt(subject: &Subject, settings: &Settings) -> String {
     let intro = match subject {
-        Subject::Pr { repo, number, title, url } => {
-            format!("Review pull request #{number} in {repo} for me: {title}\n{url}\n\nOne block for it, at the end.")
+        Subject::Pr { repo, number, title, url, context } => {
+            let context = if context.is_empty() { String::new() } else { format!("\n\n{context}") };
+            format!("Review pull request #{number} in {repo} for me: {title}\n{url}{context}\n\nOne block for it, at the end.")
         }
         Subject::Link(url) => format!(
             "Review the pull requests this points at for me: {url}\n\n\
@@ -416,9 +419,10 @@ mod tests {
     #[test]
     fn prompts_carry_the_rules_and_the_posting_choice() {
         let mut settings = Settings::default();
-        let pr = Subject::Pr { repo: "o/r", number: 7, title: "Fix", url: "https://github.com/o/r/pull/7" };
+        let pr = Subject::Pr { repo: "o/r", number: 7, title: "Fix", url: "https://github.com/o/r/pull/7", context: "Context: only these 2 files are mine." };
         let asked = prompt(&pr, &settings);
         assert!(asked.contains(DEFAULT_RULES) && asked.contains("Do not post anything") && asked.contains(FENCE));
+        assert!(asked.contains("pull/7\n\nContext: only these 2 files are mine."), "the context follows the link");
         settings.review_rules = "Be brutal.".into();
         settings.review_auto_post = true;
         let auto = prompt(&Subject::Link("https://x.slack.com/archives/C/p1"), &settings);
@@ -440,7 +444,7 @@ mod live {
     #[ignore]
     fn print_a_prompt() {
         let settings = crate::store::Settings::default();
-        let pr = super::Subject::Pr { repo: "posthog/posthog", number: 130046, title: "", url: "https://github.com/PostHog/posthog/pull/130046" };
+        let pr = super::Subject::Pr { repo: "posthog/posthog", number: 130046, title: "", url: "https://github.com/PostHog/posthog/pull/130046", context: "" };
         println!("{}", super::prompt(&pr, &settings));
     }
 }
