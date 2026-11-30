@@ -12,6 +12,7 @@ async function boot() {
     const { usePanel } = await import("./panelStore");
     Object.assign(window, { __store: useStore, __ui: useUi, __panel: usePanel });
   }
+  (await import("./zoom")).restoreZoom();
   const { default: App } = await import("./App");
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <React.StrictMode>

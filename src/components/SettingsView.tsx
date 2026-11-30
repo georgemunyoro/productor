@@ -19,6 +19,7 @@ const SHORTCUTS: [string, string][] = [
   ["⌘B", "Show or hide the sidebar"],
   ["⌘J", "Show or hide the side panel"],
   ["⌘,", "Settings"],
+  ["⌘+ and ⌘−", "Zoom in and out; ⌘0 goes back to actual size"],
 ];
 
 /** A text field that saves when focus leaves it, if its value changed. */

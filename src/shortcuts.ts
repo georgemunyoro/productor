@@ -1,6 +1,7 @@
 import { usePanel } from "./panelStore";
 import { openChats, useStore } from "./store";
 import { useUi } from "./ui";
+import { zoom } from "./zoom";
 
 /** Moves to the chat before or after the current one in its workspace. */
 function stepChat(step: number) {
@@ -26,6 +27,11 @@ export function handleShortcut(e: KeyboardEvent): boolean {
   if (!e.metaKey || e.altKey || e.ctrlKey) return false;
   const store = useStore.getState();
   const ui = useUi.getState();
+
+  // Zoom, with or without Shift: ⌘= and ⌘+ are the same key.
+  if (e.key === "=" || e.key === "+") return zoom(1), true;
+  if (e.key === "-" || e.key === "_") return zoom(-1), true;
+  if (e.key === "0" && !e.shiftKey) return zoom(0), true;
 
   if (e.shiftKey) {
     // The bracket keys report as braces when Shift is held.
