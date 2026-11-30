@@ -1,6 +1,6 @@
 [package]
 name = "productor"
-version = "0.2.0"
+version = "0.2.1"
 description = "Bespoke workspace manager for coding agents"
 authors = ["George Munyoro"]
 license = "MIT"
