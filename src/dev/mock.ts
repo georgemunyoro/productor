@@ -68,7 +68,21 @@ const inbox: InboxItem[] = [
   item("i3", 113716, "fix(query): parse operators after aliases in function arguments", { read: false, author: "ravi", teams: ["hogql"] }),
   item("i4", 100089, "refactor(query): split literal folding helpers", { author: "june", teams: ["hogql", "Team Query Performance"] }),
   item("i5", 18375, "docs: add the new retry options to the client guide", { repo: "northwind/docs", author: "docs-bot[bot]" }),
+  item("i6", 114020, "fix(billing): stop double-charging on plan downgrade", { direct: true, read: false, author: "lena" }),
+  item("i7", 113999, "feat(exports): stream large CSV exports instead of buffering", { author: "omar", teams: ["Team Exports"] }),
 ];
+
+// Some of the inbox has been triaged; the rest waits for the Triage button.
+const TRIAGES: Record<string, Partial<NonNullable<InboxItem["triage"]>>> = {
+  i1: { priority: "today", effort: "moderate", summary: "Since last month's parser rewrite, a comparison written straight after an alias failed with a syntax error. This makes the parser finish reading the alias first.", reason: "Asked of you by name and an ordinary fix with tests, but nothing is down because of it." },
+  i4: { priority: "later", effort: "deep", summary: "Splits the literal-folding helpers out of the query optimiser into their own module, with no change in behaviour.", reason: "A 900-line refactor no one is waiting on, asked of two teams." },
+  i5: { priority: "skip", effort: "quick", summary: "Documents the new retry options in the client guide.", reason: "A bot's docs update asked of your team; anyone on it can approve." },
+  i6: { priority: "now", effort: "quick", summary: "Customers who downgraded mid-cycle were charged for both plans. This prorates the old plan and skips the second charge, with a test for the downgrade path.", reason: "Asked of you by name, 40 lines, and fixes customers being overcharged right now." },
+};
+for (const entry of inbox) {
+  const t = TRIAGES[entry.id];
+  if (t) entry.triage = { status: "done", priority: "", effort: "", summary: "", reason: "", error: "", seenUpdate: entry.updatedAt, at: now, ...t };
+}
 
 const assistant = (content: unknown[], usage?: unknown): AgentEvent => ({
   type: "assistant", uuid: crypto.randomUUID(), parent_tool_use_id: null, message: { role: "assistant", content, usage },
@@ -245,7 +259,7 @@ let mcpServers: { name: string; config: Record<string, unknown> }[] = [
 
 const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
   get_state: () => ({
-    repos, workspaces, chats, statuses, prs, inbox,
+    repos, workspaces, chats, statuses, prs, inbox: [...inbox],
     background: {
       c2: [
         { id: "a1", kind: "local_agent", description: "Survey the query language surface", progress: "Reading the grammar and the function registry", startedAt: Date.now() - 4 * 60_000 },
@@ -253,7 +267,7 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
       ],
     },
     groups: [{ id: "g1", name: "Login fixes" }],
-    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "" },
+    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "" },
     problems: {},
     claudeFastRefused: null,
   }),
@@ -277,6 +291,30 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
     emit("agent-event", { chatId, event });
   },
   start_link_review: () => ["q2"],
+  start_review: ({ itemId }) => {
+    const target = inbox.find((i) => i.id === itemId)!;
+    const created = chat("q" + Date.now() + itemId, { repoId: "r1", cwd: "/Users/dev/code/atlas", title: `Review #${target.number}`, turns: 1, inboxId: target.id });
+    chats.push(created);
+    Object.assign(target, { chatId: created.id, status: "running", read: true });
+    return created.id;
+  },
+  triage_inbox: ({ again }) => {
+    // Items are replaced rather than changed, as fresh state from the backend would be.
+    const blank = { priority: "", effort: "", summary: "", reason: "", error: "", seenUpdate: "", at: 0 } as const;
+    const set = (id: string, triage: InboxItem["triage"]) => {
+      const at = inbox.findIndex((i) => i.id === id);
+      inbox[at] = { ...inbox[at], triage };
+    };
+    const todo = inbox.filter((i) => again || !i.triage || i.triage.status === "failed" || i.triage.seenUpdate !== i.updatedAt);
+    for (const i of todo) set(i.id, { ...(i.triage ?? blank), status: "running" });
+    todo.forEach((i, n) =>
+      setTimeout(() => {
+        set(i.id, { status: "done", priority: n % 2 ? "later" : "today", effort: "moderate", summary: `What “${i.title}” does, in a sentence or two.`, reason: "Why it got this priority, naming the deciding facts.", error: "", seenUpdate: i.updatedAt, at: Date.now() });
+        emit("inbox-changed", { notify: [] });
+      }, 1200 * (n + 1)),
+    );
+    return todo.length;
+  },
   list_voices: () => ["Samantha", "Daniel", "Karen", "Zoe (Premium)"],
   preview_voice: () => null,
   list_files: () => FILES,

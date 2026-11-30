@@ -125,6 +125,25 @@ export interface InboxItem {
   source?: string;
   /** Removed by the user; kept only so it does not reappear. */
   dismissed: boolean;
+  /** A quick read of the pull request: what it does and how soon to review it. */
+  triage?: Triage | null;
+}
+
+export type TriagePriority = "now" | "today" | "later" | "skip";
+
+export interface Triage {
+  status: "running" | "done" | "failed";
+  /** Empty until a first triage has finished. */
+  priority: TriagePriority | "";
+  effort: "quick" | "moderate" | "deep" | "";
+  /** What the pull request does. */
+  summary: string;
+  /** Why it got its priority. */
+  reason: string;
+  error: string;
+  /** The pull request's `updatedAt` when it was read; anything else means it changed since. */
+  seenUpdate: string;
+  at: number;
 }
 
 /** The state on GitHub of a workspace's pull request. */
@@ -167,6 +186,8 @@ export interface Settings {
   reviewAutoPost: boolean;
   /** The macOS voice that narrates agents' videos; empty picks the best installed. */
   voice: string;
+  /** How the user wants review requests prioritised; empty means the default. */
+  triageRules: string;
 }
 
 export interface ThreadComment {

@@ -64,6 +64,7 @@ fn item_from(pr: &Value) -> Option<InboxItem> {
         source: String::new(),
         teams: pr["teams"].as_array().map(|t| t.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default(),
         dismissed: false,
+        triage: None,
     })
 }
 

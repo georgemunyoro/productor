@@ -76,6 +76,8 @@ export const api = {
   deleteInboxItem: (itemId: string) => invoke<void>("delete_inbox_item", { itemId }),
   startReview: (itemId: string) => invoke<string>("start_review", { itemId }),
   refreshInbox: () => invoke<void>("refresh_inbox"),
+  /** Starts triaging the inbox; resolves to how many pull requests are being read. */
+  triageInbox: (again: boolean) => invoke<number>("triage_inbox", { again }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   openVideo: (path: string) => invoke<void>("open_video", { path }),
   readVideo: (path: string) => invoke<ArrayBuffer>("read_video", { path }),

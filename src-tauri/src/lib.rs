@@ -12,6 +12,7 @@ mod mcp;
 mod pr;
 mod store;
 mod terminal;
+mod triage;
 
 use agent::Agents;
 use serde_json::{json, Value};
@@ -736,6 +737,15 @@ async fn start_review(app: AppHandle, item_id: String) -> Result<String, String>
 #[tauri::command]
 async fn refresh_inbox(app: AppHandle) -> Result<(), String> {
     inbox::sync(&app).await
+}
+
+/// Has a model read every review request that has not been triaged since it
+/// last changed, or all of them with `again`, and say how soon each one
+/// deserves a review. Returns at once; the inbox shows the results as they
+/// come in.
+#[tauri::command]
+fn triage_inbox(app: AppHandle, again: Option<bool>) -> Result<usize, String> {
+    triage::start(&app, again.unwrap_or(false))
 }
 
 /// The user's own open pull requests on GitHub.
@@ -1558,8 +1568,9 @@ pub fn run() {
                 let _ = videos::install_helper();
             }
             let dir = app.path().app_data_dir()?;
-            let store = Store::load(dir);
+            let mut store = Store::load(dir);
             store.mark_interrupted();
+            triage::forget_interrupted(&mut store.data.inbox);
             app.manage(AppState {
                 store: Mutex::new(store),
                 agents: Agents::default(),
@@ -1612,6 +1623,7 @@ pub fn run() {
             delete_inbox_item,
             start_review,
             refresh_inbox,
+            triage_inbox,
             open_url,
             open_video,
             read_video,

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
-import type { InboxItem } from "../types";
+import type { InboxItem, PrStatus, TriagePriority } from "../types";
 import { InboxTabs } from "./InboxTabs";
 import { prChips } from "./PrStatusMarks";
 import { SidebarToggle } from "./SidebarToggle";
@@ -14,6 +14,25 @@ const STATUS: Record<InboxItem["status"], { label: string; dot: string }> = {
   failed: { label: "Agent review failed", dot: "failed" },
 };
 
+const PRIORITIES: { key: TriagePriority; label: string; tone: string }[] = [
+  { key: "now", label: "Review now", tone: "danger" },
+  { key: "today", label: "Review today", tone: "accent" },
+  { key: "later", label: "Can wait", tone: "waiting" },
+  { key: "skip", label: "Probably skip", tone: "muted" },
+];
+const PRIORITY = Object.fromEntries(PRIORITIES.map((p) => [p.key, p])) as Record<TriagePriority, (typeof PRIORITIES)[number]>;
+const EFFORT: Record<string, string> = { quick: "Quick read", moderate: "A focused sitting", deep: "Deep review" };
+
+/** Whether the next Triage run would read this item: never triaged, failed, or changed since. */
+const wantsTriage = (item: InboxItem) => {
+  if (item.number <= 0 || !item.repo) return false;
+  const t = item.triage;
+  return !t || t.status === "failed" || (t.status === "done" && t.seenUpdate !== item.updatedAt);
+};
+const triaging = (item: InboxItem) => item.triage?.status === "running";
+/** Triaged at some point, even if the pull request has changed since. */
+const priorityOf = (item: InboxItem): TriagePriority | null => item.triage?.priority || null;
+
 type Sort = "updated" | "oldest" | "requested" | "repo" | "author";
 
 interface Filters {
@@ -24,6 +43,8 @@ interface Filters {
   review: "all" | "none" | "started" | "unread";
   hideBots: boolean;
   sort: Sort;
+  /** Lay the list out in sections by triage priority. */
+  byPriority: boolean;
 }
 
 const DEFAULTS: Filters = {
@@ -33,6 +54,7 @@ const DEFAULTS: Filters = {
   review: "all",
   hideBots: false,
   sort: "updated",
+  byPriority: true,
 };
 
 const STORAGE_KEY = "inbox.filters";
@@ -59,7 +81,7 @@ function matches(item: InboxItem, f: Filters): boolean {
   if (f.hideBots && isBot(item)) return false;
   const needle = f.text.trim().toLowerCase();
   if (!needle) return true;
-  return `${item.title} ${item.repo} #${item.number} ${item.author}`.toLowerCase().includes(needle);
+  return `${item.title} ${item.repo} #${item.number} ${item.author} ${item.triage?.summary ?? ""}`.toLowerCase().includes(needle);
 }
 
 const COMPARE: Record<Sort, (a: InboxItem, b: InboxItem) => number> = {
@@ -90,7 +112,7 @@ export function InboxView() {
     const chat = chats.find((c) => c.id === item.chatId);
     return chat ? prs[chat.workspaceId ?? chat.id] : undefined;
   };
-  const { reviewInboxItem, markInboxRead, deleteInboxItem, refreshInbox, reportError } =
+  const { reviewInboxItem, reviewInboxItems, markInboxRead, deleteInboxItem, refreshInbox, triageInbox, reportError } =
     useStore.getState();
   const [refreshing, setRefreshing] = useState(false);
   const [filters, setFilters] = useState(loadFilters);
@@ -121,6 +143,17 @@ export function InboxView() {
   );
   const unread = all.filter((i) => !i.read).length;
   const filtered = items.length !== all.length;
+  const running = all.filter(triaging).length;
+  const untriaged = all.filter(wantsTriage).length;
+  const triageable = all.filter((i) => i.number > 0 && i.repo).length;
+  // Sections only once something has a priority to put it in.
+  const grouped = active.byPriority && all.some(priorityOf);
+  const sections = grouped
+    ? [
+        ...PRIORITIES.map((p) => ({ key: p.key, label: p.label, items: items.filter((i) => priorityOf(i) === p.key) })),
+        { key: "none", label: "Not triaged yet", items: items.filter((i) => !priorityOf(i)) },
+      ].filter((s) => s.items.length > 0)
+    : [{ key: "all", label: "", items }];
 
   const refresh = async () => {
     setRefreshing(true);
@@ -140,6 +173,18 @@ export function InboxView() {
         </span>
         <button className="button small header-action" disabled={refreshing} onClick={refresh}>
           {refreshing ? "Checking…" : "Check now"}
+        </button>
+        <button
+          className={"button small" + (untriaged > 0 && running === 0 ? " primary" : "")}
+          disabled={running > 0 || triageable === 0}
+          title={
+            untriaged > 0
+              ? "Have Claude read each pull request not triaged since it last changed: what it does, and how soon it deserves your review"
+              : "Read every pull request again"
+          }
+          onClick={() => void triageInbox(untriaged === 0)}
+        >
+          {running > 0 ? `Triaging ${running}…` : untriaged > 0 ? `Triage ${untriaged}` : "Triage again"}
         </button>
         <button className="button small" disabled={unread === 0} onClick={() => markInboxRead(null)}>
           Mark all read
@@ -211,6 +256,14 @@ export function InboxView() {
             Hide bots
           </label>
           <label>
+            <input
+              type="checkbox"
+              checked={active.byPriority}
+              onChange={(e) => update({ byPriority: e.target.checked })}
+            />
+            Group by priority
+          </label>
+          <label>
             Sort
             <select value={active.sort} onChange={(e) => update({ sort: e.target.value as Sort })}>
               <option value="updated">Recently updated</option>
@@ -239,73 +292,130 @@ export function InboxView() {
               </button>
             </p>
           )}
-          <ul className="member-list">
-            {items.map((item) => (
-              <li key={item.id} className={"inbox-item" + (item.read ? "" : " unread")}>
-                <div className="inbox-main">
-                  <span className="inbox-top">
-                    <span className={`dot ${STATUS[item.status].dot}`} aria-hidden />
-                    <span className="inbox-title">{item.title}</span>
-                  </span>
-                  <span className="inbox-meta">
-                    <span>
-                      {item.number > 0 ? `${item.repo} #${item.number}` : item.url}
-                      {item.author && ` · by ${item.author}`}
-                      {item.updatedAt && ` · ${ago(item.updatedAt)}`}
-                    </span>
-                    <span className={"chip" + (item.direct ? " direct" : "")}>
-                      {item.source === "link"
-                        ? "You asked for this"
-                        : item.direct
-                        ? "Asked of you"
-                        : item.teams?.length
-                          ? `Asked of ${item.teams.join(", ")}`
-                          : "Asked of your team"}
-                    </span>
-                    <span className={`chip ${item.status}`}>{STATUS[item.status].label}</span>
-                    {prOf(item) &&
-                      prChips(prOf(item)!).map((chip) => (
-                        <span key={chip.label} className={`chip tone-${chip.tone}`} title={chip.title}>
-                          {chip.label}
-                        </span>
-                      ))}
-                  </span>
-                  {item.summary && <span className="inbox-summary">{item.summary}</span>}
-                  <span className="inbox-actions">
-                    <button
-                      className="button small primary"
-                      disabled={reviewingItemId !== null}
-                      onClick={() => reviewInboxItem(item)}
-                    >
-                      {reviewingItemId === item.id
-                        ? "Starting…"
-                        : item.chatId
-                          ? "Open agent review"
-                          : "Have Claude review it"}
-                    </button>
-                    <button
-                      className="button small"
-                      onClick={() => {
+          {sections.map((section) => {
+            const unreviewed = section.items.filter((i) => !i.chatId);
+            return (
+              <section key={section.key} className="inbox-section">
+                {grouped && (
+                  <h3 className="inbox-section-head">
+                    <span>{section.label}</span>
+                    <span className="inbox-section-count">{section.items.length}</span>
+                    {section.key !== "skip" && unreviewed.length > 0 && (
+                      <button
+                        className="button small"
+                        disabled={reviewingItemId !== null}
+                        title="Start an agent review of each one here that has none yet, and stay in the inbox"
+                        onClick={() => void reviewInboxItems(unreviewed)}
+                      >
+                        {unreviewed.length === 1 ? "Review it" : `Review all ${unreviewed.length}`}
+                      </button>
+                    )}
+                  </h3>
+                )}
+                <ul className="member-list">
+                  {section.items.map((item) => (
+                    <InboxRow
+                      key={item.id}
+                      item={item}
+                      pr={prOf(item)}
+                      busy={reviewingItemId !== null}
+                      starting={reviewingItemId === item.id}
+                      onReview={() => reviewInboxItem(item)}
+                      onOpen={() => {
                         if (!item.read) void markInboxRead(item.id);
                         api.openUrl(item.url).catch(reportError);
                       }}
-                    >
-                      Open on GitHub
-                    </button>
-                  </span>
-                </div>
-                <button
-                  className="icon-button"
-                  title="Remove from inbox"
-                  onClick={() => deleteInboxItem(item.id)}
-                >
-                  ×
-                </button>
-              </li>
-            ))}
-          </ul>
+                      onRemove={() => deleteInboxItem(item.id)}
+                    />
+                  ))}
+                </ul>
+              </section>
+            );
+          })}
         </div>
       </div>
     </div>
+  );
+}
+
+function InboxRow(props: {
+  item: InboxItem;
+  pr: PrStatus | undefined;
+  busy: boolean;
+  starting: boolean;
+  onReview: () => void;
+  onOpen: () => void;
+  onRemove: () => void;
+}) {
+  const { item, pr, busy, starting } = props;
+  const triage = item.triage;
+  const priority = priorityOf(item);
+  const stale = triage?.status === "done" && triage.seenUpdate !== item.updatedAt;
+  return (
+    <li className={"inbox-item" + (item.read ? "" : " unread")}>
+      <div className="inbox-main">
+        <span className="inbox-top">
+          <span className={`dot ${STATUS[item.status].dot}`} aria-hidden />
+          <span className="inbox-title">{item.title}</span>
+        </span>
+        <span className="inbox-meta">
+          <span>
+            {item.number > 0 ? `${item.repo} #${item.number}` : item.url}
+            {item.author && ` · by ${item.author}`}
+            {item.updatedAt && ` · ${ago(item.updatedAt)}`}
+          </span>
+          {priority && <span className={`chip tone-${PRIORITY[priority].tone}`}>{PRIORITY[priority].label}</span>}
+          {triage?.effort && <span className="chip">{EFFORT[triage.effort]}</span>}
+          {triaging(item) && <span className="chip tone-running">Triaging…</span>}
+          {stale && (
+            <span className="chip" title="The pull request has changed since it was triaged; Triage reads it again">
+              Changed since triage
+            </span>
+          )}
+          <span className={"chip" + (item.direct ? " direct" : "")}>
+            {item.source === "link"
+              ? "You asked for this"
+              : item.direct
+                ? "Asked of you"
+                : item.teams?.length
+                  ? `Asked of ${item.teams.join(", ")}`
+                  : "Asked of your team"}
+          </span>
+          <span className={`chip ${item.status}`}>{STATUS[item.status].label}</span>
+          {pr &&
+            prChips(pr).map((chip) => (
+              <span key={chip.label} className={`chip tone-${chip.tone}`} title={chip.title}>
+                {chip.label}
+              </span>
+            ))}
+        </span>
+        {triage?.summary && <span className="inbox-triage">{triage.summary}</span>}
+        {triage?.reason && (
+          <span className="inbox-reason">
+            <strong>Why {priority ? PRIORITY[priority].label.toLowerCase() : "this priority"}:</strong> {triage.reason}
+          </span>
+        )}
+        {triage?.status === "failed" && (
+          <span className="inbox-reason failed">Could not triage this one: {triage.error}</span>
+        )}
+        {item.summary && (
+          <span className="inbox-summary">
+            {triage?.summary && <strong>Agent review: </strong>}
+            {item.summary}
+          </span>
+        )}
+        <span className="inbox-actions">
+          <button className="button small primary" disabled={busy} onClick={props.onReview}>
+            {starting ? "Starting…" : item.chatId ? "Open agent review" : "Have Claude review it"}
+          </button>
+          <button className="button small" onClick={props.onOpen}>
+            Open on GitHub
+          </button>
+        </span>
+      </div>
+      <button className="icon-button" title="Remove from inbox" onClick={props.onRemove}>
+        ×
+      </button>
+    </li>
   );
 }

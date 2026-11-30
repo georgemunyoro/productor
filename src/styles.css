@@ -1697,6 +1697,50 @@ a {
   overflow-wrap: anywhere;
 }
 
+.inbox-triage {
+  padding-left: 17px;
+  overflow-wrap: anywhere;
+}
+
+.inbox-reason {
+  padding-left: 17px;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.inbox-reason strong,
+.inbox-summary strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.inbox-reason.failed {
+  color: var(--danger);
+}
+
+.inbox-section + .inbox-section {
+  margin-top: 20px;
+}
+
+.inbox-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.inbox-section-count {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.inbox-section-head .button {
+  margin-left: auto;
+}
+
 .inbox-actions {
   display: flex;
   gap: 8px;
@@ -2106,6 +2150,10 @@ a {
 .chip.tone-accent {
   color: color-mix(in srgb, var(--tone) 75%, var(--text));
   background: color-mix(in srgb, var(--tone) 16%, transparent);
+}
+
+.chip.tone-muted {
+  color: var(--text-muted);
 }
 
 .pr-mark {

@@ -95,6 +95,10 @@ interface AppStore {
   markInboxRead: (itemId: string | null) => Promise<void>;
   deleteInboxItem: (itemId: string) => Promise<void>;
   refreshInbox: () => Promise<void>;
+  /** Has a model triage what has not been triaged since it changed, or everything with `again`. */
+  triageInbox: (again: boolean) => Promise<void>;
+  /** Starts agent reviews of several items, one after another, without leaving the inbox. */
+  reviewInboxItems: (items: InboxItem[]) => Promise<void>;
   refreshPr: (workspaceId: string) => Promise<void>;
   prAction: (workspaceId: string, chatId: string | null, action: PrAction) => Promise<void>;
   setAutoPr: (workspaceId: string, enabled: boolean) => Promise<void>;
@@ -343,7 +347,7 @@ export const useStore = create<AppStore>((set, get) => {
     inbox: [],
     prs: {},
     agentDefaults: { claudeModel: null, codexModel: null, codexFast: false },
-    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "" },
+    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "" },
     problems: {},
     claudeFastRefused: null,
     selectedView: null,
@@ -875,6 +879,33 @@ export const useStore = create<AppStore>((set, get) => {
         await get().refresh();
       } catch (e) {
         fail(e);
+      }
+    },
+
+    triageInbox: async (again) => {
+      try {
+        await api.triageInbox(again);
+        await get().refresh();
+      } catch (e) {
+        fail(e);
+      }
+    },
+
+    reviewInboxItems: async (items) => {
+      if (get().reviewingItemId) return;
+      try {
+        for (const item of items) {
+          if (item.chatId) continue;
+          set({ reviewingItemId: item.id });
+          if (!item.read) await api.markInboxRead(item.id);
+          await api.startReview(item.id);
+          await get().refresh();
+        }
+      } catch (e) {
+        fail(e);
+      } finally {
+        set({ reviewingItemId: null });
+        await get().refresh();
       }
     },
 

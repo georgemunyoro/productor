@@ -88,11 +88,23 @@ fn prompt(asked: &str, reply: &str) -> String {
 
 /// Asks a small, fast model for the name, with no tools and nothing saved.
 async fn ask(prompt: &str, use_api_key: bool) -> Option<String> {
+    match ask_model(prompt, "haiku", use_api_key, Duration::from_secs(60)).await {
+        Ok(answer) => clean(&answer),
+        Err(e) => {
+            eprintln!("naming a chat failed: {e}");
+            None
+        }
+    }
+}
+
+/// One answer from Claude to a prompt, with no tools, no MCP servers, none
+/// of the user's settings and nothing saved: a plain question and answer.
+pub async fn ask_model(prompt: &str, model: &str, use_api_key: bool, timeout: Duration) -> Result<String, String> {
     use tokio::io::AsyncWriteExt;
     let mut cmd = Command::new("claude");
     // The prompt goes in on stdin: `--tools` takes a list, and would read a
     // prompt after it as one more tool name.
-    cmd.args(["-p", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "", "--tools", ""])
+    cmd.args(["-p", "--model", model, "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "", "--tools", ""])
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -101,16 +113,20 @@ async fn ask(prompt: &str, use_api_key: bool) -> Option<String> {
     if !use_api_key {
         cmd.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN");
     }
-    let mut child = cmd.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    stdin.write_all(prompt.as_bytes()).await.ok()?;
+    let mut child = cmd.spawn().map_err(|e| format!("Could not run Claude Code: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("Could not talk to Claude Code.")?;
+    stdin.write_all(prompt.as_bytes()).await.map_err(|e| e.to_string())?;
     drop(stdin);
-    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await.ok()?.ok()?;
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| "Claude took too long to answer.".to_string())?
+        .map_err(|e| e.to_string())?;
     if !output.status.success() {
-        eprintln!("naming a chat failed: {}", String::from_utf8_lossy(&output.stderr).trim());
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Err(if stderr.is_empty() { stdout } else { stderr });
     }
-    clean(&String::from_utf8_lossy(&output.stdout))
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 /// The model's answer as a name, or nothing if it did not give one.

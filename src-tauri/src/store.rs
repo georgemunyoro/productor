@@ -224,6 +224,31 @@ pub struct InboxItem {
     /// The user removed it from the inbox. It is remembered, hidden, for as
     /// long as the request stands, so the next check does not bring it back.
     pub dismissed: bool,
+    /// What a quick read of the pull request made of it, once triaged.
+    pub triage: Option<Triage>,
+}
+
+/// A quick read of a pull request waiting on the user: what it does and how
+/// soon it deserves their review.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Triage {
+    /// running, done or failed.
+    pub status: String,
+    /// now, today, later or skip.
+    pub priority: String,
+    /// quick, moderate or deep: how long a review will take.
+    pub effort: String,
+    /// What the pull request does, in a sentence or two.
+    pub summary: String,
+    /// Why it got its priority.
+    pub reason: String,
+    /// Why triage failed, when it did.
+    pub error: String,
+    /// The pull request's `updated_at` when it was read, so a triage can be
+    /// told apart from a stale one.
+    pub seen_update: String,
+    pub at: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -248,6 +273,9 @@ pub struct Settings {
     pub review_auto_post: bool,
     /// The macOS voice agents narrate with; empty picks the best installed.
     pub voice: String,
+    /// How the user wants their review requests prioritised, in their words.
+    /// Empty means the default.
+    pub triage_rules: String,
 }
 
 impl Default for Settings {
@@ -260,6 +288,7 @@ impl Default for Settings {
             review_rules: crate::reviews::DEFAULT_RULES.into(),
             review_auto_post: false,
             voice: String::new(),
+            triage_rules: String::new(),
         }
     }
 }

@@ -372,12 +372,20 @@ export function SettingsView() {
   );
 }
 
+/** What triage follows until the user writes their own; kept in step with triage.rs. */
+const TRIAGE_DEFAULT = `Review now: asked of me by name and small enough to get through quickly, re-requests after I already reviewed, or anything someone is blocked on (a fix for something broken, a hotfix, a release, a pull request others are stacked on).
+Review today: ordinary features and fixes asked of me or my team that are ready for review.
+Can wait: big or exploratory changes and refactors no one is waiting on, and team requests others on the team are likely to pick up.
+Probably skip: drafts, failing checks or merge conflicts (the author has work to do first), already approved by someone else on a team request, and bot dependency bumps.`;
+
 /** How the user wants pull requests reviewed. Saved when the box loses focus. */
 function ReviewRules() {
   const settings = useStore((s) => s.settings);
   const setSettings = useStore((s) => s.setSettings);
   const [rules, setRules] = useState(settings.reviewRules);
   useEffect(() => setRules(settings.reviewRules), [settings.reviewRules]);
+  const [triage, setTriage] = useState(settings.triageRules);
+  useEffect(() => setTriage(settings.triageRules), [settings.triageRules]);
   return (
     <section className="form">
       <h2>Reviews</h2>
@@ -404,6 +412,19 @@ function ReviewRules() {
       <span className="hint">
         Off, the review page shows exactly what would be posted, and one click posts it. On, the agent approves or
         comments by itself as your rules say.
+      </span>
+      <label htmlFor="triage-rules">How to triage your review requests</label>
+      <textarea
+        id="triage-rules"
+        rows={6}
+        placeholder={TRIAGE_DEFAULT}
+        value={triage}
+        onChange={(e) => setTriage(e.target.value)}
+        onBlur={() => triage !== settings.triageRules && void setSettings({ ...settings, triageRules: triage })}
+      />
+      <span className="hint">
+        Triage in the inbox sorts each pull request into Review now, Review today, Can wait or Probably skip by these.
+        Left empty, it follows the rules shown.
       </span>
     </section>
   );
