@@ -69,6 +69,7 @@ function Palette() {
     }
     const action = (label: string, run: () => void, detail?: string) =>
       all.push({ key: `action:${label}`, section: "Actions", label, detail, run });
+    action("Review a pull request or Slack thread…", () => useUi.getState().setReviewOpen(true), "⌘R");
     action("Inbox", () => store.selectView("inbox"));
     action("Settings", () => store.selectView("settings"), "⌘,");
     for (const repo of repos) {

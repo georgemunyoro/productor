@@ -3,11 +3,13 @@
 import { describe, expect, test } from "bun:test";
 import { rankFiles, tokenAt } from "../src/components/Composer";
 import { prChips } from "../src/components/PrStatusMarks";
-import { buildItems } from "../src/components/Transcript";
-import { parseDiff } from "../src/diff";
+import { buildItems, groupWork } from "../src/components/Transcript";
+import { parseDiff, showsLine } from "../src/diff";
+import { splitReplies, splitReviews, splitVideos } from "../src/replies";
 import { conversationMarkdown } from "../src/exportChat";
 import { highlightLine, languageFor } from "../src/highlight";
-import type { AgentEvent, PrStatus } from "../src/types";
+import { configOf, EMPTY_FORM, formFromJson, formOf, joinCommand, splitCommand } from "../src/mcp";
+import type { AgentEvent, Chat, InboxItem, PrStatus, Workspace } from "../src/types";
 
 describe("composer completions", () => {
   test("finds the file or command being typed at the caret", () => {
@@ -102,6 +104,13 @@ describe("transcript", () => {
     expect(end).toMatchObject({ turn: 1, hasSnapshot: true, meta: "1m 5s · 1k of 100k context (1%)" });
   });
 
+  test("folds runs of tool calls into one unit, leaving what was said in place", () => {
+    const kinds = groupWork(items).map((i) => i.kind);
+    expect(kinds).toEqual(["user", "work", "todos", "text", "turnEnd", "user", "notice"]);
+    const thinkingOnly = groupWork([{ kind: "thinking", key: "t", text: "hm" }, { kind: "text", key: "x", text: "hi" }]);
+    expect(thinkingOnly.map((i) => i.kind)).toEqual(["thinking", "text"]);
+  });
+
   test("numbers each message by the turn it starts, and marks a cut-off turn", () => {
     expect(items.filter((i) => i.kind === "user").map((i) => i.kind === "user" && i.turn)).toEqual([1, 2]);
     expect(items[items.length - 1]).toMatchObject({ kind: "notice", error: true });
@@ -138,4 +147,116 @@ test("highlights known languages and escapes everything else", () => {
   expect(languageFor("notes.unknownext")).toBeUndefined();
   expect(highlightLine("const a = 1;", "ts")).toContain("hljs-keyword");
   expect(highlightLine("<b>&", undefined)).toBe("&lt;b&gt;&amp;");
+});
+
+test("drafted review replies are taken out of the message and counted", () => {
+  const block = '```productor-replies\n[{"thread": "T1", "reply": "Done."}, {"thread": "T2", "reply": "No."}]\n```';
+  expect(splitReplies(`I fixed both.\n\n${block}`)).toEqual({ text: "I fixed both.", drafted: 2 });
+  expect(splitReplies("Nothing drafted.")).toEqual({ text: "Nothing drafted.", drafted: 0 });
+  // Half-streamed: the block is hidden but offers nothing yet.
+  expect(splitReplies('Working.\n\n```productor-replies\n[{"thread": "T1", "re')).toEqual({ text: "Working.", drafted: 0 });
+});
+
+test("a thread is placed on the diff line it was written on", () => {
+  const [file] = parseDiff("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -10,3 +10,3 @@\n keep\n-old\n+new\n keep\n");
+  expect(showsLine(file, "new", 11)).toBe(true);
+  expect(showsLine(file, "old", 11)).toBe(true);
+  expect(showsLine(file, "old", 10)).toBe(false);
+  expect(showsLine(file, "new", 40)).toBe(false);
+});
+
+test("a review block is read out of the agent's message", () => {
+  const review = {
+    background: "B", change: "C", verdict: "request_changes", reason: "R",
+    findings: [
+      { severity: "nit", title: "Small" },
+      { severity: "bug", title: "Big", path: "a.py", line: 3, code: "```py\nx = 1\n```" },
+    ],
+  };
+  const found = splitReviews("Done.\n\n```productor-review\n" + JSON.stringify(review) + "\n```");
+  expect(found.text).toBe("Done.");
+  expect(found.reviews[0].findings.map((f) => f.title)).toEqual(["Big", "Small"]);
+  expect(found.reviews[0].findings[0]).toMatchObject({ line: 3, code: "x = 1", suggestion: "" });
+  expect(found.reviews[0]).toMatchObject({ verdict: "request_changes", post: null, posted: false, repo: "" });
+  expect(splitReviews('Soon.\n```productor-review\n{"background": "Half')).toEqual({ text: "Soon.", reviews: [], writing: true });
+  expect(splitReviews("Just prose.").reviews).toEqual([]);
+});
+
+test("a message can hold one review per pull request, each with what to post", () => {
+  const block = (number: number, post: unknown) =>
+    "```productor-review\n" + JSON.stringify({ repo: "PostHog/posthog", number, verdict: "approve", post, posted: number === 2 }) + "\n```";
+  const message = `Two pull requests.\n\n${block(1, { verdict: "pending", body: "", comments: [{ path: "a.py", line: 3, body: "Drops rows." }, { path: "b.py", body: "no line" }] })}\n\n${block(2, { verdict: "approve" })}`;
+  const found = splitReviews(message);
+  expect(found.text).toBe("Two pull requests.");
+  expect(found.reviews.map((r) => [r.repo, r.number, r.post?.verdict, r.posted])).toEqual([
+    ["posthog/posthog", 1, "pending", false],
+    ["posthog/posthog", 2, "approve", true],
+  ]);
+  expect(found.reviews[0].post?.comments).toEqual([{ path: "a.py", line: 3, body: "Drops rows." }]);
+});
+
+test("videos an agent rendered are taken out of its message", () => {
+  const block = '```productor-video\n{"path": "/Users/me/productor/videos/c1/media/flow.mp4", "title": "How a query is parsed"}\n```';
+  const found = splitVideos(`Here's the flow.\n\n${block}\n\nAsk if any step is unclear.`);
+  expect(found.text).toBe("Here's the flow.\n\nAsk if any step is unclear.");
+  expect(found.videos).toEqual([{ path: "/Users/me/productor/videos/c1/media/flow.mp4", title: "How a query is parsed" }]);
+  expect(splitVideos("Rendering…\n```productor-video\n{\"pa").text).toBe("Rendering…");
+  expect(splitVideos("```productor-video\nnot json\n```").videos).toEqual([]);
+});
+
+describe("MCP server settings", () => {
+  test("a command line splits into words like a shell would and reads back the same", () => {
+    expect(splitCommand(`npx -y  @scope/server "/Users/me/My Notes" --name='a "b"' c\\ d ""`)).toEqual([
+      "npx", "-y", "@scope/server", "/Users/me/My Notes", `--name=a "b"`, "c d", "",
+    ]);
+    const words = ["uvx", "server", "/My Notes", "it's", "", "--k=v"];
+    expect(splitCommand(joinCommand(words))).toEqual(words);
+    expect(joinCommand(["npx", "-y", "@scope/server"])).toBe("npx -y @scope/server");
+  });
+
+  test("the form turns into the settings Claude Code keeps, and says what is missing", () => {
+    const local = { ...EMPTY_FORM, name: "notes", command: 'uvx notes-server "/My Notes"', env: "API_KEY=a=b\n\n REGION = eu " };
+    expect(configOf(local)).toEqual({
+      config: { type: "stdio", command: "uvx", args: ["notes-server", "/My Notes"], env: { API_KEY: "a=b", REGION: "eu" } },
+    });
+    const remote = { ...EMPTY_FORM, name: "sentry", kind: "http" as const, url: " https://mcp.sentry.dev/mcp ", headers: "Authorization: Bearer a:b" };
+    expect(configOf(remote)).toEqual({
+      config: { type: "http", url: "https://mcp.sentry.dev/mcp", headers: { Authorization: "Bearer a:b" } },
+    });
+    expect(configOf({ ...remote, headers: "" })).toEqual({ config: { type: "http", url: "https://mcp.sentry.dev/mcp" } });
+
+    const wrong = (form: typeof local) => "error" in configOf(form);
+    expect(wrong({ ...local, name: "my notes" })).toBe(true);
+    expect(wrong({ ...local, command: "  " })).toBe(true);
+    expect(wrong({ ...local, env: "API_KEY" })).toBe(true);
+    expect(wrong({ ...remote, url: "mcp.sentry.dev" })).toBe(true);
+    expect(wrong({ ...remote, headers: "Bearer abc" })).toBe(true);
+  });
+
+  test("changing a server keeps the settings the form has no field for", () => {
+    const original = { name: "docs", config: { type: "http", url: "https://a.test/mcp", headers: { "X-Key": "k" }, oauth: { clientId: "c" } } };
+    const form = formOf(original);
+    expect(form).toEqual({ name: "docs", kind: "http", command: "", env: "", url: "https://a.test/mcp", headers: "X-Key: k" });
+    expect(configOf({ ...form, url: "https://b.test/mcp" }, original)).toEqual({
+      config: { oauth: { clientId: "c" }, type: "http", url: "https://b.test/mcp", headers: { "X-Key": "k" } },
+    });
+    // They would mean nothing to a different kind of server.
+    expect(configOf({ ...form, kind: "stdio", command: "docs-server" }, original)).toEqual({
+      config: { type: "stdio", command: "docs-server", args: [], env: {} },
+    });
+    // A server written without a type is a command.
+    expect(formOf({ name: "g", config: { command: "/bin/mcp-grafana", args: ["-t", "stdio"], env: { URL: "https://g.test" } } })).toMatchObject({
+      kind: "stdio", command: "/bin/mcp-grafana -t stdio", env: "URL=https://g.test",
+    });
+  });
+
+  test("pasted JSON settings fill the form in", () => {
+    const wrapped = '{ "mcpServers": { "my.files": { "command": "npx", "args": ["-y", "files", "/tmp/a b"], "env": { "K": "v" } } } }';
+    expect(formFromJson(wrapped)).toEqual({ name: "my-files", kind: "stdio", command: "npx -y files '/tmp/a b'", env: "K=v", url: "", headers: "" });
+    expect(formFromJson('{ "sentry": { "type": "sse", "url": "https://s.test/sse" } }')).toMatchObject({ name: "sentry", kind: "sse", url: "https://s.test/sse" });
+    expect(formFromJson('{ "url": "https://s.test/mcp" }')).toMatchObject({ name: "", kind: "http" });
+    expect(formFromJson("https://s.test/mcp")).toBeNull();
+    expect(formFromJson('{ "mcpServers": {} }')).toBeNull();
+    expect(formFromJson('["a"]')).toBeNull();
+  });
 });

@@ -9,6 +9,7 @@ import { api, type Member } from "./api";
 import { useTerminals } from "./terminals";
 import { useUi } from "./ui";
 import type {
+  BackgroundTask,
   AgentDefaults,
   AgentEvent,
   AgentKind,
@@ -54,6 +55,8 @@ interface AppStore {
   /** Assistant text streamed so far for the message in flight. */
   partials: Record<string, string>;
   permissions: Record<string, PermissionRequest[]>;
+  /** Work each chat's agent left running in the background. */
+  background: Record<string, BackgroundTask[]>;
   creatingWorkspaceIn: string | null;
   error: string | null;
 
@@ -70,6 +73,8 @@ interface AppStore {
   promoteChat: (chatId: string) => Promise<void>;
   deleteChat: (chatId: string) => Promise<void>;
   renameChat: (chatId: string, title: string) => Promise<void>;
+  /** Sets a chat aside as done, or brings it back. */
+  finishChat: (chatId: string, finished: boolean) => Promise<void>;
   renameWorkspace: (workspaceId: string, name: string) => Promise<void>;
   setChatAgent: (chatId: string, agent: AgentKind) => Promise<void>;
   setChatOptions: (chat: Chat, model: string | null, fast: boolean | null) => Promise<void>;
@@ -83,6 +88,8 @@ interface AppStore {
   archiveGroup: (groupId: string) => Promise<void>;
   broadcast: (groupId: string, text: string) => Promise<{ sent: number; skipped: number }>;
   selectView: (view: "inbox" | "settings") => void;
+  /** Starts reviews of what pasted text links to, and shows the first. Resolves to whether any started. */
+  startLinkReview: (text: string) => Promise<boolean>;
   /** Opens an item's review, starting one if there is none yet. */
   reviewInboxItem: (item: InboxItem) => Promise<void>;
   markInboxRead: (itemId: string | null) => Promise<void>;
@@ -242,6 +249,7 @@ export const useStore = create<AppStore>((set, get) => {
     const chat =
       chatId ??
       get().selectedChatIds[workspaceId] ??
+      openChats(get().chats, workspaceId)[0]?.id ??
       get().chats.find((c) => c.workspaceId === workspaceId)?.id;
     set((s) => ({
       selectedWorkspaceId: workspaceId,
@@ -335,7 +343,7 @@ export const useStore = create<AppStore>((set, get) => {
     inbox: [],
     prs: {},
     agentDefaults: { claudeModel: null, codexModel: null, codexFast: false },
-    settings: { useApiKey: false, editor: "code" },
+    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "" },
     problems: {},
     claudeFastRefused: null,
     selectedView: null,
@@ -354,6 +362,7 @@ export const useStore = create<AppStore>((set, get) => {
     transcripts: {},
     partials: {},
     permissions: {},
+    background: {},
     creatingWorkspaceIn: null,
     error: null,
 
@@ -365,12 +374,20 @@ export const useStore = create<AppStore>((set, get) => {
         const previous = get().statuses[payload.chatId] ?? "idle";
         set((s) => ({
           statuses: { ...s.statuses, [payload.chatId]: payload.status },
+          // Starting or finishing a turn is activity; keep the order current
+          // without waiting for the next refresh.
+          chats: s.chats.map((c) => (c.id === payload.chatId ? { ...c, lastActive: Date.now() } : c)),
           permissions:
             payload.status === "idle" ? { ...s.permissions, [payload.chatId]: [] } : s.permissions,
           partials: payload.status === "idle" ? { ...s.partials, [payload.chatId]: "" } : s.partials,
         }));
         onStatus(payload.chatId, payload.status, previous);
       });
+      await listen<{ chatId: string; tasks: BackgroundTask[] }>("background-tasks", ({ payload }) =>
+        set((s) => ({ background: { ...s.background, [payload.chatId]: payload.tasks } })),
+      );
+      // A chat was renamed by the app, once it knew what the chat was about.
+      await listen("chats-changed", () => void get().refresh());
       await listen<{ commands: SlashCommand[] }>("agent-commands", ({ payload }) =>
         useUi.getState().setCommands(payload.commands),
       );
@@ -527,7 +544,7 @@ export const useStore = create<AppStore>((set, get) => {
         // Fall back to another chat in the same workspace, if there is one.
         const workspaceId = chat?.workspaceId;
         if (workspaceId && get().selectedChatIds[workspaceId] === chatId) {
-          const next = get().chats.filter((c) => c.workspaceId === workspaceId).pop();
+          const next = openChats(get().chats, workspaceId)[0] ?? get().chats.find((c) => c.workspaceId === workspaceId);
           set((s) => {
             const selectedChatIds = { ...s.selectedChatIds };
             if (next) selectedChatIds[workspaceId] = next.id;
@@ -604,6 +621,23 @@ export const useStore = create<AppStore>((set, get) => {
       try {
         await api.renameChat(chatId, title);
         await get().refresh();
+      } catch (e) {
+        fail(e);
+      }
+    },
+
+    finishChat: async (chatId, finished) => {
+      const chat = get().chats.find((c) => c.id === chatId);
+      try {
+        await api.setChatFinished(chatId, finished);
+        await get().refresh();
+        // Move off a chat that has just been set aside, to the next open one.
+        const workspaceId = chat?.workspaceId;
+        if (finished && workspaceId && get().selectedChatIds[workspaceId] === chatId) {
+          const next = openChats(get().chats, workspaceId)[0];
+          if (next) select(workspaceId, next.id);
+        }
+        if (!finished && workspaceId) select(workspaceId, chatId);
       } catch (e) {
         fail(e);
       }
@@ -788,6 +822,24 @@ export const useStore = create<AppStore>((set, get) => {
       }
     },
 
+    startLinkReview: async (text) => {
+      const s = get();
+      // Code is read from the repository being looked at, when a link does not say.
+      const repoId =
+        s.workspaces.find((w) => w.id === s.selectedWorkspaceId)?.repoId ??
+        s.chats.find((c) => c.id === s.selectedQuickChatId)?.repoId ??
+        null;
+      try {
+        const chatIds = await api.startLinkReview(text, repoId);
+        await get().refresh();
+        if (chatIds[0]) selectQuick(chatIds[0]);
+        return chatIds.length > 0;
+      } catch (e) {
+        fail(e);
+        return false;
+      }
+    },
+
     reviewInboxItem: async (item) => {
       if (get().reviewingItemId) return;
       if (!item.read) void get().markInboxRead(item.id);
@@ -897,4 +949,18 @@ export function workspaceStatus(
     if (status === "running") result = status;
   }
   return result;
+}
+
+/** A workspace's chats that are not finished, most recently active first. */
+export function openChats(chats: Chat[], workspaceId: string): Chat[] {
+  return byActivity(chats.filter((c) => c.workspaceId === workspaceId && !c.finished));
+}
+
+/** A workspace's finished chats, most recently active first. */
+export function finishedChats(chats: Chat[], workspaceId: string): Chat[] {
+  return byActivity(chats.filter((c) => c.workspaceId === workspaceId && c.finished));
+}
+
+function byActivity(chats: Chat[]): Chat[] {
+  return [...chats].sort((a, b) => (b.lastActive ?? b.createdAt) - (a.lastActive ?? a.createdAt));
 }

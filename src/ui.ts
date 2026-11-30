@@ -21,6 +21,8 @@ interface UiStore {
   commands: SlashCommand[];
   theme: Theme;
   paletteOpen: boolean;
+  /** The box for starting a review from pasted links. */
+  reviewOpen: boolean;
   findOpen: boolean;
 
   setDraft: (chatId: string, text: string) => void;
@@ -34,6 +36,7 @@ interface UiStore {
   setCommands: (commands: SlashCommand[]) => void;
   setTheme: (theme: Theme) => void;
   setPaletteOpen: (open: boolean) => void;
+  setReviewOpen: (open: boolean) => void;
   setFindOpen: (open: boolean) => void;
 }
 
@@ -73,6 +76,7 @@ export const useUi = create<UiStore>((set, get) => {
     commands: [],
     theme,
     paletteOpen: false,
+    reviewOpen: false,
     findOpen: false,
 
     setDraft: (chatId, text) => {
@@ -124,6 +128,7 @@ export const useUi = create<UiStore>((set, get) => {
     },
 
     setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
+    setReviewOpen: (reviewOpen) => set({ reviewOpen }),
     setFindOpen: (findOpen) => set({ findOpen }),
   };
 });

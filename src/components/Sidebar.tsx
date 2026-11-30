@@ -1,8 +1,8 @@
 import { confirm, open } from "@tauri-apps/plugin-dialog";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Member } from "../api";
 import { usePanel } from "../panelStore";
-import { groupStatus, useStore, workspaceStatus } from "../store";
+import { finishedChats, groupStatus, openChats, useStore, workspaceStatus } from "../store";
 import { tagStyle } from "../tags";
 import { useUi } from "../ui";
 import type { Chat, InboxItem, Workspace } from "../types";
@@ -153,7 +153,12 @@ function GroupMenu({ member, current }: { member: Member; current: string | null
 
 function WorkspaceRow({ workspace, detail }: { workspace: Workspace; detail: string }) {
   const selected = useStore((s) => s.selectedWorkspaceId === workspace.id);
-  const status = useStore((s) => workspaceStatus(workspace.id, s.chats, s.statuses));
+  const status = useStore((s) => {
+    const status = workspaceStatus(workspace.id, s.chats, s.statuses);
+    // Work left running in the background counts as running.
+    const background = s.chats.some((c) => c.workspaceId === workspace.id && s.background[c.id]?.length);
+    return status === "idle" && background ? "running" : status;
+  });
   const pr = useStore((s) => s.prs[workspace.id]);
   // Something happened in one of its chats while it was not on screen.
   const unread = useUi((u) =>
@@ -162,6 +167,19 @@ function WorkspaceRow({ workspace, detail }: { workspace: Workspace; detail: str
   const { selectWorkspace, archiveWorkspace, renameWorkspace } = useStore.getState();
   const [renaming, setRenaming] = useState(false);
   const member: Member = { kind: "workspace", id: workspace.id };
+  // A workspace with more than one chat lists them under it.
+  const allChats = useStore((s) => s.chats);
+  const chats = useMemo(() => openChats(allChats, workspace.id), [allChats, workspace.id]);
+  const finished = useMemo(() => finishedChats(allChats, workspace.id), [allChats, workspace.id]);
+  const nested = chats.length > 1 || finished.length > 0;
+  const openKey = `open:${workspace.id}`;
+  const expanded = usePanel((s) => Boolean(s.collapsed[openKey]));
+  // Opening a workspace shows its chats; it can be folded again after.
+  useEffect(() => {
+    if (selected && nested && !usePanel.getState().collapsed[openKey]) usePanel.getState().toggleSection(openKey);
+    // Only on becoming selected, so folding it back up sticks.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected]);
 
   const archive = async () => {
     const ok = await confirm(
@@ -211,18 +229,151 @@ function WorkspaceRow({ workspace, detail }: { workspace: Workspace; detail: str
             </span>
           </button>
         )}
+        {nested && (
+          <button
+            className="chat-count"
+            aria-expanded={expanded}
+            title={expanded ? "Hide its chats" : "Show its chats"}
+            onClick={() => usePanel.getState().toggleSection(openKey)}
+          >
+            {chats.length}
+          </button>
+        )}
         <GroupMenu member={member} current={workspace.groupId} />
         <button className="icon-button row-action" title="Archive workspace" onClick={archive}>
           ×
         </button>
       </div>
+      {nested && expanded && <WorkspaceChats workspace={workspace} chats={chats} finished={finished} />}
+    </li>
+  );
+}
+
+/** "5m", "2h", "3d": how long ago, briefly. */
+function shortAgo(at: number, now: number): string {
+  const minutes = Math.max(0, Math.round((now - at) / 60_000));
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 60 * 24) return `${Math.round(minutes / 60)}h`;
+  return `${Math.round(minutes / (60 * 24))}d`;
+}
+
+/** The current time, updated every minute, for "5m ago" labels. */
+function useMinute(): number {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
+
+/** A workspace's chats, most recently active first, with finished ones folded away. */
+function WorkspaceChats({ workspace, chats, finished }: { workspace: Workspace; chats: Chat[]; finished: Chat[] }) {
+  const showFinished = usePanel((s) => Boolean(s.collapsed[`finished:${workspace.id}`]));
+  const now = useMinute();
+  return (
+    <ul className="workspace-chats">
+      {chats.map((chat) => (
+        <ChatRow key={chat.id} chat={chat} now={now} />
+      ))}
+      <li>
+        <button className="chat-row-add" onClick={() => void useStore.getState().createChat(workspace.id)}>
+          + New chat
+        </button>
+      </li>
+      {finished.length > 0 && (
+        <li>
+          <button
+            className="chat-row-finished"
+            aria-expanded={showFinished}
+            onClick={() => usePanel.getState().toggleSection(`finished:${workspace.id}`)}
+          >
+            <span className="chevron" aria-hidden>
+              ▸
+            </span>
+            {finished.length} finished
+          </button>
+        </li>
+      )}
+      {showFinished && finished.map((chat) => <ChatRow key={chat.id} chat={chat} now={now} />)}
+    </ul>
+  );
+}
+
+function ChatRow({ chat, now }: { chat: Chat; now: number }) {
+  const workspaceId = chat.workspaceId ?? "";
+  const selected = useStore((s) => s.selectedWorkspaceId === workspaceId && s.selectedChatIds[workspaceId] === chat.id);
+  const status = useStore((s) => {
+    const status = s.statuses[chat.id] ?? "idle";
+    return status === "idle" && s.background[chat.id]?.length ? "running" : status;
+  });
+  const unread = useUi((u) => Boolean(u.unread[chat.id]));
+  const [renaming, setRenaming] = useState(false);
+  const { selectChat, renameChat, finishChat, closeChat } = useStore.getState();
+  const title = chat.title ?? "New chat";
+
+  const remove = async () => {
+    const ok = await confirm(`“${title}” and its conversation will be deleted.`, {
+      title: "Delete this chat?",
+      kind: "warning",
+      okLabel: "Delete chat",
+    });
+    if (ok) await closeChat(chat.id);
+  };
+
+  return (
+    <li className={"chat-row" + (selected ? " selected" : "") + (chat.finished ? " finished" : "")}>
+      {renaming ? (
+        <InlineRename
+          className="rename-input"
+          label="Chat name"
+          value={chat.title ?? ""}
+          onDone={(name) => {
+            setRenaming(false);
+            if (name) void renameChat(chat.id, name);
+          }}
+        />
+      ) : (
+        <button
+          className="chat-row-main"
+          title={`${title} (double-click to rename)`}
+          onClick={() => selectChat(chat.id)}
+          onDoubleClick={() => setRenaming(true)}
+        >
+          <span className={`dot ${status}`} aria-hidden />
+          <span className="chat-row-title">
+            {unread && !selected && <span className="unread-dot" aria-label="New activity" />}
+            {title}
+            {chat.agent === "codex" && <span className="chat-row-agent"> · Codex</span>}
+          </span>
+          <span className="chat-row-time">{shortAgo(chat.lastActive ?? chat.createdAt, now)}</span>
+        </button>
+      )}
+      {chat.finished ? (
+        <>
+          <button className="icon-button row-action" title="Reopen" onClick={() => void finishChat(chat.id, false)}>
+            ↺
+          </button>
+          <button className="icon-button row-action" title="Delete chat" onClick={remove}>
+            ×
+          </button>
+        </>
+      ) : (
+        <button className="icon-button row-action" title="Finish: set it aside, kept and searchable" onClick={() => void finishChat(chat.id, true)}>
+          ✓
+        </button>
+      )}
     </li>
   );
 }
 
 function QuickChatRow({ chat }: { chat: Chat }) {
   const selected = useStore((s) => s.selectedQuickChatId === chat.id);
-  const status = useStore((s) => s.statuses[chat.id] ?? "idle");
+  const status = useStore((s) => {
+    const status = s.statuses[chat.id] ?? "idle";
+    return status === "idle" && s.background[chat.id]?.length ? "running" : status;
+  });
   const { selectChat, deleteChat, renameChat } = useStore.getState();
   const [renaming, setRenaming] = useState(false);
   const unread = useUi((u) => Boolean(u.unread[chat.id]));
@@ -356,7 +507,7 @@ function RepoSection({ repoId }: { repoId: string }) {
         )}
         <button
           className="icon-button"
-          title="Quick chat: ask about this repository, read-only, no workspace"
+          title="Quick chat: ask anything, without a workspace; it asks before changing anything"
           onClick={() => openQuickChat(repo.id)}
         >
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden>
@@ -463,6 +614,13 @@ export function Sidebar() {
                   </span>
                 )}
               </button>
+              <button
+                className="icon-button"
+                title="Review a pull request or a Slack thread (⌘R)"
+                onClick={() => useUi.getState().setReviewOpen(true)}
+              >
+                +
+              </button>
             </div>
             {reviews.length > 0 && !reviewsCollapsed && (
               <ul className="nav-children">
@@ -471,14 +629,15 @@ export function Sidebar() {
                     <div className={"workspace quick" + (item.chatId === openChatId ? " selected" : "")}>
                       <button
                         className="workspace-main"
-                        title={`${item.repo} #${item.number}: ${item.title}`}
+                        title={item.number ? `${item.repo} #${item.number}: ${item.title}` : item.title}
                         onClick={() => reviewInboxItem(item)}
                       >
                         <span className={`dot ${REVIEW_DOT[item.status]}`} aria-hidden />
                         <span className="workspace-text">
                           <span className="workspace-title">
                             <span className="workspace-name">
-                              #{item.number} {item.title}
+                              {item.number > 0 && `#${item.number} `}
+                              {item.title}
                             </span>
                             {reviewPr(item.chatId) && <PrMark pr={reviewPr(item.chatId)!} hideNumber />}
                           </span>

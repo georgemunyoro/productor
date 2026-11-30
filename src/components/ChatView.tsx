@@ -1,4 +1,3 @@
-import { confirm } from "@tauri-apps/plugin-dialog";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { copyText } from "../clipboard";
@@ -6,8 +5,7 @@ import { conversationMarkdown } from "../exportChat";
 import { usePanel } from "../panelStore";
 import { useStore } from "../store";
 import { tagStyle } from "../tags";
-import { AGENT_NAMES, type Chat, type Workspace } from "../types";
-import { useUi } from "../ui";
+import { AGENT_NAMES, type BackgroundTask, type Workspace } from "../types";
 import { Composer } from "./Composer";
 import { FindBar } from "./FindBar";
 import { InlineRename } from "./InlineRename";
@@ -33,17 +31,15 @@ export function ChatView() {
   const status = useStore((s) => (chatId ? (s.statuses[chatId] ?? "idle") : "idle"));
   const events = useStore((s) => (chatId ? s.transcripts[chatId] : undefined));
   const permissions = useStore((s) => (chatId ? s.permissions[chatId] : undefined)) ?? [];
-  const unread = useUi((s) => s.unread);
   const {
     createChat,
-    selectChat,
+    finishChat,
     sendMessage,
     interrupt,
     respondPermission,
     answerQuestion,
     promoteChat,
     forkChat,
-    closeChat,
     newChatLike,
   } = useStore.getState();
   const panelOpen = usePanel((s) => s.open);
@@ -104,24 +100,11 @@ export function ChatView() {
     );
   }
 
-  const workspaceChats = workspace ? chats.filter((c) => c.workspaceId === workspace.id) : [];
   const busy = status !== "idle";
   const root = workspace?.path ?? quickChat?.cwd ?? "";
   // Codex can only fork a whole thread, so only its latest turn is a valid
   // fork point, and only once it has finished.
   const canFork = (turn: number) => agent === "claude" || (turn === chat?.turns && !busy);
-
-  const close = async (target: Chat, label: string) => {
-    if (target.turns > 0 || target.title) {
-      const ok = await confirm(`“${label}” and its conversation will be deleted.`, {
-        title: "Close this chat?",
-        kind: "warning",
-        okLabel: "Close chat",
-      });
-      if (!ok) return;
-    }
-    await closeChat(target.id);
-  };
 
   // Editing a message means going back to before it: a fork from the turn
   // that ended just before, or a fresh chat if it was the first message.
@@ -156,45 +139,44 @@ export function ChatView() {
               {workspace.branch}
             </span>
           </div>
-          <nav className="tabs">
-            {workspaceChats.map((tab, i) =>
-              tab.id === renamingId ? (
+          {chat && (
+            <div className="chat-current">
+              {renamingId === chat.id ? (
                 <InlineRename
-                  key={tab.id}
-                  className="tab selected"
+                  className="rename-input"
                   label="Chat name"
-                  value={tab.title ?? ""}
+                  value={chat.title ?? ""}
                   onDone={(title) => {
                     setRenamingId(null);
-                    if (title) void useStore.getState().renameChat(tab.id, title);
+                    if (title) void useStore.getState().renameChat(chat.id, title);
                   }}
                 />
               ) : (
-                <span key={tab.id} className={"tab closable" + (tab.id === chatId ? " selected" : "")}>
-                  <button
-                    onClick={() => selectChat(tab.id)}
-                    onDoubleClick={() => setRenamingId(tab.id)}
-                    title={`${tab.title ?? chatLabel(tab, i)} (double-click to rename)`}
-                  >
-                    {unread[tab.id] && tab.id !== chatId && (
-                      <span className="unread-dot" aria-label="New activity" />
-                    )}
-                    {chatLabel(tab, i)}
-                  </button>
-                  <button
-                    className="tab-close"
-                    title="Close chat"
-                    onClick={() => close(tab, chatLabel(tab, i))}
-                  >
-                    ×
-                  </button>
+                <span className="chat-current-title" title="Double-click to rename" onDoubleClick={() => setRenamingId(chat.id)}>
+                  {chat.title ?? "New chat"}
+                  {chat.agent === "codex" && <span className="chat-row-agent"> · Codex</span>}
                 </span>
-              ),
-            )}
-            <button className="icon-button" title="New chat (⌘T)" onClick={() => createChat(workspace.id)}>
-              +
-            </button>
-          </nav>
+              )}
+              {chat.finished ? (
+                <button className="button small" onClick={() => void finishChat(chat.id, false)}>
+                  Reopen
+                </button>
+              ) : (
+                (chat.turns > 0 || chat.title) && (
+                  <button
+                    className="button small"
+                    title="Set this chat aside: it moves to the workspace's finished list and stays searchable"
+                    onClick={() => void finishChat(chat.id, true)}
+                  >
+                    Finish
+                  </button>
+                )
+              )}
+              <button className="icon-button" title="New chat (⌘T)" onClick={() => createChat(workspace.id)}>
+                +
+              </button>
+            </div>
+          )}
           <WorkspaceMenu workspace={workspace} />
           <button
             className={"button small" + (panelOpen ? " active" : "")}
@@ -209,17 +191,17 @@ export function ChatView() {
         <header className="chat-header" data-tauri-drag-region>
           <SidebarToggle whenSidebar="hidden" />
           <div className="chat-heading" data-tauri-drag-region>
-            <strong>{quickRepo?.name}</strong>
-            <span className="chat-branch">quick chat · read-only</span>
+            <strong>{quickRepo?.name ?? quickChat?.title}</strong>
+            <span className="chat-branch">quick chat</span>
           </div>
-          <button
+          {quickRepo && <button
             className="button small header-action"
             disabled={busy || promoting}
             title="Create a workspace and continue this conversation there, with the agent able to make changes"
             onClick={() => chatId && promoteChat(chatId)}
           >
             {promoting ? "Promoting…" : "Promote to workspace"}
-          </button>
+          </button>}
         </header>
       )}
 
@@ -306,6 +288,7 @@ export function ChatView() {
                 />
               ))}
             {status === "running" && <div className="working">Working…</div>}
+            {chatId && <BackgroundTasks chatId={chatId} />}
           </div>
         </div>
         {away && (
@@ -323,7 +306,7 @@ export function ChatView() {
           chat={chat}
           busy={busy}
           placeholder={
-            workspace ? `Ask ${AGENT_NAMES[agent]} to do something…` : "Ask about this repository…"
+            workspace ? `Ask ${AGENT_NAMES[agent]} to do something…` : quickRepo ? "Ask anything, or about this repository…" : "Ask a follow-up…"
           }
           // The agents cannot read each other's sessions, so the agent is
           // fixed once the conversation has started.
@@ -333,12 +316,6 @@ export function ChatView() {
       )}
     </div>
   );
-}
-
-function chatLabel(chat: Chat, index: number) {
-  const suffix = chat.agent === "codex" ? " · Codex" : "";
-  if (!chat.title) return `Chat ${index + 1}${suffix}`;
-  return (chat.title.length > 28 ? chat.title.slice(0, 27) + "…" : chat.title) + suffix;
 }
 
 /** Things to do with a workspace's folder, behind a "⋯" button. */
@@ -410,5 +387,50 @@ function WorkspaceMenu({ workspace }: { workspace: Workspace }) {
         </div>
       )}
     </span>
+  );
+}
+
+const NO_TASKS: BackgroundTask[] = [];
+
+const TASK_KIND: Record<string, string> = { local_agent: "Subagent", local_bash: "Command" };
+
+function since(startedAt: number, now: number): string {
+  const minutes = Math.floor((now - startedAt) / 60_000);
+  return minutes < 1 ? "just started" : `${minutes}m`;
+}
+
+/** What the agent left running while it waits. It reports back on its own
+ * when the work finishes, so the chat looks idle in the meantime. */
+function BackgroundTasks({ chatId }: { chatId: string }) {
+  const tasks = useStore((s) => s.background[chatId] ?? NO_TASKS);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (tasks.length === 0) return;
+    const timer = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, [tasks.length]);
+  if (tasks.length === 0) return null;
+  return (
+    <div className="background-tasks" role="status">
+      <div className="background-head">
+        <span className="dot running" aria-hidden />
+        {tasks.length === 1 ? "1 task" : `${tasks.length} tasks`} running in the background. The agent
+        picks this up again when {tasks.length === 1 ? "it finishes" : "they finish"}.
+      </div>
+      <ul>
+        {tasks.map((task) => (
+          <li key={task.id}>
+            <span className="background-kind">{TASK_KIND[task.kind] ?? "Task"}</span>
+            <span className="background-text">
+              {task.description}
+              {task.progress && task.progress !== task.description && (
+                <span className="background-progress">{task.progress}</span>
+              )}
+            </span>
+            <span className="background-time">{since(task.startedAt, now)}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }

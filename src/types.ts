@@ -63,6 +63,12 @@ export interface Chat {
   fast: boolean | null;
   /** Set on a chat started from an inbox item; such chats are reached through the inbox. */
   inboxId: string | null;
+  /** Still named after the first line of its first message; a better name is on its way. */
+  autoTitle?: boolean;
+  /** Set aside as done: listed apart, and brought back by a new message. */
+  finished?: boolean;
+  /** When a message was last sent or answered. */
+  lastActive?: number;
 }
 
 export type ChatStatus = "idle" | "running" | "awaiting_permission";
@@ -73,6 +79,17 @@ export type ChatStatus = "idle" | "running" | "awaiting_permission";
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AgentEvent = { type: string } & Record<string, any>;
+
+/** Work an agent left running while it waits: a subagent or a shell command. */
+export interface BackgroundTask {
+  id: string;
+  /** "local_agent", "local_bash" and so on. */
+  kind: string;
+  description: string;
+  /** What it is doing now, when the agent has said. */
+  progress: string | null;
+  startedAt: number;
+}
 
 export interface PermissionRequest {
   requestId: string;
@@ -102,6 +119,10 @@ export interface InboxItem {
   read: boolean;
   /** Asked of you by name, rather than of a team you are on. */
   direct: boolean;
+  /** The user's teams it was asked of, by name. */
+  teams: string[];
+  /** "link" when the user started it from a link; then `number` is 0 until the agent finds the pull requests. */
+  source?: string;
   /** Removed by the user; kept only so it does not reappear. */
   dismissed: boolean;
 }
@@ -136,7 +157,42 @@ export interface Settings {
   useApiKey: boolean;
   /** Command that opens a folder in the user's editor. */
   editor: string;
+  /** Start new workspaces as copy-on-write clones of an existing checkout. */
+  shareCheckouts: boolean;
+  /** Agents use every tool without asking; questions and plans still come to the user. */
+  fullAuto: boolean;
+  /** How the user wants pull requests reviewed, in their words. */
+  reviewRules: string;
+  /** Agents post their reviews themselves instead of leaving it to a click. */
+  reviewAutoPost: boolean;
+  /** The macOS voice that narrates agents' videos; empty picks the best installed. */
+  voice: string;
 }
+
+export interface ThreadComment {
+  author: string;
+  body: string;
+  createdAt: string;
+  url: string;
+}
+
+/** A review conversation on GitHub, attached to a line of the diff. */
+export interface Thread {
+  id: string;
+  path: string;
+  line: number | null;
+  /** RIGHT is the new version of the file, LEFT the old. */
+  side: "LEFT" | "RIGHT";
+  resolved: boolean;
+  /** The code under it has changed since it was written. */
+  outdated: boolean;
+  comments: ThreadComment[];
+  /** The reply the workspace's agent has proposed. */
+  draft: string | null;
+}
+
+/** "pending" is a draft review, left for the user to submit on GitHub. */
+export type Verdict = "comment" | "approve" | "request_changes" | "pending";
 
 /** A slash command the agent accepts. */
 export interface SlashCommand {
@@ -182,4 +238,21 @@ export interface StorageEntry {
   name: string;
   path: string;
   kb: number;
+}
+
+/** An MCP server in Claude Code's own configuration, with its settings as Claude Code keeps them. */
+export interface McpServer {
+  name: string;
+  config: Record<string, unknown>;
+}
+
+/** How an MCP server was doing when last connected to. */
+export interface McpStatus {
+  name: string;
+  /** The command or address it is reached by. */
+  target: string;
+  /** "off" covers servers that are not set up or not yet approved. */
+  state: "connected" | "needs_auth" | "failed" | "off";
+  /** Why it failed or is off, when Claude Code says. */
+  detail: string;
 }

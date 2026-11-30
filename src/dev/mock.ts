@@ -4,7 +4,7 @@
  * It serves fixture data and plays back a canned reply, which is enough to
  * look at and click through every screen. It is never part of a build.
  */
-import type { AgentEvent, Chat, InboxItem, PrStatus, Repo, Workspace } from "../types";
+import type { AgentEvent, Chat, InboxItem, PrStatus, Repo, Workspace, Thread } from "../types";
 
 type Handler = (event: { event: string; payload: unknown; id: number }) => void;
 
@@ -18,8 +18,8 @@ function emit(event: string, payload: unknown) {
 
 const now = Date.now();
 const repos: Repo[] = [
-  { id: "r1", name: "posthog", path: "/Users/dev/code/posthog", runScript: "pnpm dev", setupScript: "pnpm install" },
-  { id: "r2", name: "productor", path: "/Users/dev/code/productor", runScript: null, setupScript: null },
+  { id: "r1", name: "atlas", path: "/Users/dev/code/atlas", runScript: "pnpm dev", setupScript: "pnpm install" },
+  { id: "r2", name: "beacon", path: "/Users/dev/code/beacon", runScript: null, setupScript: null },
 ];
 const workspace = (id: string, repoId: string, name: string, branch: string, extra: Partial<Workspace> = {}): Workspace => ({
   id, repoId, name, branch, path: `/Users/dev/productor/workspaces/${name}`, createdAt: now, archived: false,
@@ -28,7 +28,7 @@ const workspace = (id: string, repoId: string, name: string, branch: string, ext
 const workspaces: Workspace[] = [
   workspace("w1", "r1", "havana", "george/havana", { groupId: "g1", autoPr: true }),
   workspace("w2", "r1", "lisbon", "george/lisbon", { groupId: "g1" }),
-  workspace("w3", "r1", "Review #105800 reject invalid regexes", "george/kigali", { linkedPr: { repo: "posthog/posthog", number: 105800 } }),
+  workspace("w3", "r1", "Review #105800 reject invalid regexes", "george/kigali", { linkedPr: { repo: "northwind/atlas", number: 105800 } }),
   workspace("w4", "r2", "nairobi", "george/nairobi"),
   workspace("w5", "r2", "oslo", "george/oslo", { archived: true }),
 ];
@@ -37,35 +37,37 @@ const chat = (id: string, extra: Partial<Chat>): Chat => ({
   turns: 0, groupId: null, plan: false, linkedPr: null, model: null, fast: null, inboxId: null, ...extra,
 });
 const chats: Chat[] = [
-  chat("c1", { workspaceId: "w1", title: "Fix the login redirect loop", turns: 2 }),
-  chat("c2", { workspaceId: "w1", title: "Add tests for the redirect", turns: 1, agent: "codex" }),
-  chat("c3", { workspaceId: "w2", title: "Speed up the trends query", turns: 1 }),
-  chat("c4", { workspaceId: "w3", title: "Review #105800", turns: 1, inboxId: "i2", linkedPr: { repo: "posthog/posthog", number: 105800 } }),
+  chat("c1", { workspaceId: "w1", title: "Fix the login redirect loop", turns: 2, lastActive: now - 5 * 60_000 }),
+  chat("c2", { workspaceId: "w1", title: "Add tests for the redirect", turns: 1, agent: "codex", lastActive: now - 2 * 3600_000 }),
+  chat("c6", { workspaceId: "w1", title: "Review #113716 operator parsing after aliases", turns: 3, lastActive: now - 26 * 3600_000 }),
+  chat("c7", { workspaceId: "w1", title: "Why the SSO callback drops the next param", turns: 2, finished: true, lastActive: now - 3 * 86_400_000 }),
+  chat("c3", { workspaceId: "w2", title: "Speed up the reports query", turns: 1 }),
+  chat("c4", { workspaceId: "w3", title: "Review #105800", turns: 1, inboxId: "i2", linkedPr: { repo: "northwind/atlas", number: 105800 } }),
   chat("c5", { workspaceId: "w4", title: null }),
-  chat("q1", { repoId: "r1", cwd: "/Users/dev/code/posthog", title: "Where is the rust hogql parser?", turns: 1 }),
-  chat("q2", { repoId: "r1", cwd: "/Users/dev/code/posthog", title: "Review #68930", turns: 1, inboxId: "i1", linkedPr: { repo: "posthog/posthog", number: 68930 } }),
+  chat("q1", { repoId: "r1", cwd: "/Users/dev/code/atlas", title: "Where is the rate limiter configured?", turns: 1 }),
+  chat("q2", { repoId: "r1", cwd: "/Users/dev/code/atlas", title: "Review #68930", turns: 1, inboxId: "i1", linkedPr: { repo: "northwind/atlas", number: 68930 } }),
 ];
 const pr = (number: number, title: string, extra: Partial<PrStatus>): PrStatus => ({
-  number, title, url: `https://github.com/posthog/posthog/pull/${number}`, state: "OPEN", draft: false, ci: "passing",
+  number, title, url: `https://github.com/northwind/atlas/pull/${number}`, state: "OPEN", draft: false, ci: "passing",
   failingChecks: [], review: "review_required", unresolvedThreads: [], mergeable: "mergeable", headSha: "abc", ...extra,
 });
 const prs: Record<string, PrStatus> = {
   w1: pr(113394, "fix(auth): stop the login redirect loop", { ci: "failing", failingChecks: ["Backend tests", "Lint"], unresolvedThreads: ["t1", "t2"], review: "changes_requested" }),
-  w2: pr(113171, "perf(trends): cache ranked breakdowns", { review: "approved" }),
-  w3: pr(105800, "fix(actions): reject invalid regexes in action steps", { ci: "pending" }),
-  q2: pr(68930, "fix(hogql): let comparisons bind to aliased expressions again", { mergeable: "conflicting" }),
+  w2: pr(113171, "perf(reports): cache ranked breakdowns", { review: "approved" }),
+  w3: pr(105800, "fix(rules): reject invalid regexes before they reach the database", { ci: "pending" }),
+  q2: pr(68930, "fix(query): let comparisons bind to aliased expressions again", { mergeable: "conflicting" }),
 };
 const item = (id: string, number: number, title: string, extra: Partial<InboxItem>): InboxItem => ({
-  id, kind: "review_request", repo: "posthog/posthog", number, title, author: "ann", url: `https://github.com/posthog/posthog/pull/${number}`,
+  id, kind: "review_request", repo: "northwind/atlas", number, title, author: "ann", url: `https://github.com/northwind/atlas/pull/${number}`,
   chatId: null, status: "new", summary: "", createdAt: now, updatedAt: new Date(now - 3600_000 * number % 90_000_000).toISOString(),
-  read: true, direct: false, dismissed: false, ...extra,
+  read: true, direct: false, teams: [], dismissed: false, ...extra,
 });
 const inbox: InboxItem[] = [
-  item("i1", 68930, "fix(hogql): let comparisons bind to aliased expressions again", { direct: true, chatId: "q2", status: "done", read: false, author: "sakce", summary: "The change makes comparison operators bind to aliased expressions again. I'd approve it with one question: the new branch in `visit_alias` skips type resolution when the alias shadows a column." }),
-  item("i2", 105800, "fix(actions): reject invalid regexes in action steps before ClickHouse", { chatId: "c4", status: "running", author: "flcrom" }),
-  item("i3", 113716, "fix(hogql): parse operators after aliases in function arguments", { read: false, author: "zemamba" }),
-  item("i4", 100089, "refactor(hogql): split literal folding helpers", { author: "pauldambra" }),
-  item("i5", 18375, "docs: Add toIntOrDefault to ClickHouse functions list", { repo: "posthog/posthog.com", author: "inkeep[bot]" }),
+  item("i1", 68930, "fix(query): let comparisons bind to aliased expressions again", { direct: true, chatId: "q2", status: "done", read: false, author: "mira", summary: "Comparisons written after an alias were read as part of the alias, so those queries failed. This teaches the parser to finish the alias first. 3 findings." }),
+  item("i2", 105800, "fix(rules): reject invalid regexes before they reach the database", { chatId: "c4", status: "running", author: "tomas", teams: ["Team Rules"] }),
+  item("i3", 113716, "fix(query): parse operators after aliases in function arguments", { read: false, author: "ravi", teams: ["hogql"] }),
+  item("i4", 100089, "refactor(query): split literal folding helpers", { author: "june", teams: ["hogql", "Team Query Performance"] }),
+  item("i5", 18375, "docs: add the new retry options to the client guide", { repo: "northwind/docs", author: "docs-bot[bot]" }),
 ];
 
 const assistant = (content: unknown[], usage?: unknown): AgentEvent => ({
@@ -77,14 +79,45 @@ const toolResult = (id: string, content: string, isError = false, parent: string
 const result = (ms: number): AgentEvent => ({
   type: "result", subtype: "success", is_error: false, duration_ms: ms, modelUsage: { "claude-opus": { contextWindow: 1_000_000 } },
 });
+const REVIEW = {
+  repo: "northwind/atlas",
+  number: 68930,
+  title: "fix(query): let comparisons bind to aliased expressions again",
+  background: "Atlas lets people write report queries like `SELECT price * 2 AS doubled`. The part after `AS` is an *alias*: a nickname for the expression before it. The query parser is the code that reads that text and works out which pieces belong together.",
+  change: "Since last month's parser rewrite, a comparison written right after an alias (for example `doubled > 10`) was read as part of the alias itself, so those queries failed with a confusing syntax error. This pull request teaches the parser to finish reading the alias first and then apply the comparison to it.",
+  walkthrough: [
+    { path: "atlas/query/parser.py", what: "Reads an alias as a complete unit before looking for a comparison after it." },
+    { path: "atlas/query/visitor.py", what: "Adds a shortcut for aliases that have the same name as a real column." },
+    { path: "atlas/query/tests/test_parser.py", what: "Six new tests covering comparisons after aliases." },
+  ],
+  findings: [
+    { severity: "risk", title: "An alias named after a real column skips the type check", path: "atlas/query/visitor.py", line: 212,
+      code: "if alias.name in self.columns:\n    return alias  # already resolved",
+      explanation: "The new shortcut assumes that if an alias has the same name as a column, its type is already known. That is not true when the alias renames something else. Example: `SELECT toString(price) AS price` makes `price` text, but later steps would still treat it as a number, so `price > 10` compares text with a number and returns wrong rows without any error.",
+      suggestion: "Only take the shortcut when the alias points at the column of the same name; otherwise resolve the type as before." },
+    { severity: "question", title: "Is the old error message still reachable?", path: "atlas/query/parser.py", line: 88, code: "",
+      explanation: "The message \"unexpected operator after alias\" is still in the file, but I could not find an input that produces it any more. If it is dead, removing it avoids confusing the next reader.", suggestion: "" },
+    { severity: "nit", title: "One test name says the opposite of what it checks", path: "atlas/query/tests/test_parser.py", line: 141, code: "def test_alias_rejects_comparison():",
+      explanation: "The test asserts that the comparison is accepted.", suggestion: "Rename it to `test_alias_accepts_comparison`." },
+  ],
+  verdict: "comment",
+  reason: "The fix is right, but the shortcut for same-named aliases can silently return wrong results.",
+  post: {
+    verdict: "pending",
+    body: "",
+    comments: [{ path: "atlas/query/visitor.py", line: 212, body: "This shortcut also fires when the alias renames something else (`toString(price) AS price`), so later comparisons treat text as a number and return wrong rows. Could it only apply when the alias points at the same column?" }],
+  },
+  posted: false,
+};
+
 const transcripts: Record<string, AgentEvent[]> = {
   c1: [
     { type: "productor_user", text: "Users get stuck in a redirect loop after logging in when the `next` param is another login URL. Can you find and fix it?", attachments: ["/Users/dev/Desktop/redirect-loop.png"] },
     assistant([{ type: "thinking", thinking: "The loop probably comes from not validating `next`. Let me look at how the login view resolves the redirect target before changing anything." }]),
     assistant([{ type: "text", text: "I'll look at how the login view resolves its redirect target." }]),
-    assistant([{ type: "tool_use", id: "t1", name: "Grep", input: { pattern: "def get_redirect_url", path: "posthog/" } }]),
-    toolResult("t1", "posthog/views/login.py:142:    def get_redirect_url(self):\nposthog/utils/redirects.py:18:def get_redirect_url(request):"),
-    assistant([{ type: "tool_use", id: "t2", name: "Read", input: { file_path: "/Users/dev/productor/workspaces/havana/posthog/views/login.py" } }]),
+    assistant([{ type: "tool_use", id: "t1", name: "Grep", input: { pattern: "def get_redirect_url", path: "atlas/" } }]),
+    toolResult("t1", "atlas/views/login.py:142:    def get_redirect_url(self):\natlas/utils/redirects.py:18:def get_redirect_url(request):"),
+    assistant([{ type: "tool_use", id: "t2", name: "Read", input: { file_path: "/Users/dev/productor/workspaces/havana/atlas/views/login.py" } }]),
     toolResult("t2", "class LoginView(View):\n    ..."),
     assistant([{ type: "tool_use", id: "t3", name: "TodoWrite", input: { todos: [
       { content: "Reproduce the loop with a failing test", status: "completed" },
@@ -95,11 +128,11 @@ const transcripts: Record<string, AgentEvent[]> = {
     { ...assistant([{ type: "tool_use", id: "t4a", name: "Grep", input: { pattern: "get_redirect_url\\(" } }]), parent_tool_use_id: "t4" },
     toolResult("t4a", "3 matches", false, "t4"),
     toolResult("t4", "Three callers: LoginView, SignupView and the SSO callback."),
-    assistant([{ type: "tool_use", id: "t5", name: "Edit", input: { file_path: "/Users/dev/productor/workspaces/havana/posthog/views/login.py" } }]),
+    assistant([{ type: "tool_use", id: "t5", name: "Edit", input: { file_path: "/Users/dev/productor/workspaces/havana/atlas/views/login.py" } }]),
     toolResult("t5", "Edited."),
-    assistant([{ type: "tool_use", id: "t6", name: "Bash", input: { command: "pytest posthog/views/test/test_login.py -k redirect" } }]),
+    assistant([{ type: "tool_use", id: "t6", name: "Bash", input: { command: "pytest atlas/views/test/test_login.py -k redirect" } }]),
     toolResult("t6", "FAILED test_login.py::test_next_cannot_be_login - AssertionError: 302 != 200\n1 failed, 11 passed", true),
-    assistant([{ type: "text", text: "The loop is fixed, with one test still failing that I need to look at.\n\n## What was wrong\n\n`get_redirect_url` accepted any same-origin path as `next`, including `/login` itself, so a logged-in user was sent straight back to the login page.\n\n```python\ndef get_redirect_url(self) -> str:\n    target = self.request.GET.get(\"next\", \"/\")\n    # A login URL as the target would loop forever.\n    if is_login_path(target):\n        return \"/\"\n    return target\n```\n\n| File | Change |\n| --- | --- |\n| `posthog/views/login.py` | Reject login paths as targets |\n| `posthog/utils/redirects.py` | New `is_login_path` helper |\n\nSee the [Django docs on redirects](https://docs.djangoproject.com/en/5.0/topics/http/shortcuts/#redirect) for the general pattern." }], { input_tokens: 4, cache_read_input_tokens: 182_000, cache_creation_input_tokens: 9_000 }),
+    assistant([{ type: "text", text: "The loop is fixed, with one test still failing that I need to look at.\n\n## What was wrong\n\n`get_redirect_url` accepted any same-origin path as `next`, including `/login` itself, so a logged-in user was sent straight back to the login page.\n\n```python\ndef get_redirect_url(self) -> str:\n    target = self.request.GET.get(\"next\", \"/\")\n    # A login URL as the target would loop forever.\n    if is_login_path(target):\n        return \"/\"\n    return target\n```\n\n| File | Change |\n| --- | --- |\n| `atlas/views/login.py` | Reject login paths as targets |\n| `atlas/utils/redirects.py` | New `is_login_path` helper |\n\nSee the [Django docs on redirects](https://docs.djangoproject.com/en/5.0/topics/http/shortcuts/#redirect) for the general pattern." }], { input_tokens: 4, cache_read_input_tokens: 182_000, cache_creation_input_tokens: 9_000 }),
     result(184_000),
     { type: "productor_snapshot", turn: 1, sha: "abc" },
     { type: "productor_user", text: "Nice. Fix the failing test too.", attachments: [] },
@@ -110,20 +143,20 @@ const transcripts: Record<string, AgentEvent[]> = {
     assistant([{ type: "text", text: "Committed. Pushing the branch now." }]),
   ],
   c3: [
-    { type: "productor_user", text: "The trends query takes 9s on large teams. Profile it.", attachments: [] },
+    { type: "productor_user", text: "The reports query takes 9s on large teams. Profile it.", attachments: [] },
     assistant([{ type: "text", text: "Most of the time goes to the ranked breakdown subquery, which runs once per series." }]),
     result(62_000),
     { type: "productor_user", text: "Cache it per team.", attachments: [] },
     { type: "productor_interrupted" },
   ],
   q1: [
-    { type: "productor_user", text: "Where is the rust hogql parser?", attachments: [] },
-    assistant([{ type: "text", text: "The Rust HogQL parser is in `rust/hogql/parser/`. It's a crate called `hogql_parser_rs`.\n\n- `src/lex.rs` is the lexer.\n- `src/parse.rs` holds the parser itself." }]),
+    { type: "productor_user", text: "Where is the rate limiter configured?", attachments: [] },
+    assistant([{ type: "text", text: "The rate limiter is configured in `services/limiter/`.\n\n- `src/bucket.rs` holds the token bucket.\n- `config/limits.toml` sets the per-route limits." }]),
     result(9_000),
   ],
   q2: [
     { type: "productor_user", text: "My review has been requested on pull request #68930…", attachments: [] },
-    assistant([{ type: "text", text: "I'd approve it with one question for the author about alias shadowing." }]),
+    assistant([{ type: "text", text: "Here is my review.\n\n```productor-review\n" + JSON.stringify(REVIEW, null, 1) + "\n```" }]),
     result(120_000),
   ],
   c4: [{ type: "productor_user", text: "My review has been requested on pull request #105800…", attachments: [] }],
@@ -137,10 +170,10 @@ const transcripts: Record<string, AgentEvent[]> = {
   c5: [],
 };
 
-const DIFF = `diff --git a/posthog/views/login.py b/posthog/views/login.py
+const DIFF = `diff --git a/atlas/views/login.py b/atlas/views/login.py
 index 1111111..2222222 100644
---- a/posthog/views/login.py
-+++ b/posthog/views/login.py
+--- a/atlas/views/login.py
++++ b/atlas/views/login.py
 @@ -140,9 +140,13 @@ class LoginView(View):
      template_name = "login.html"
  
@@ -154,11 +187,11 @@ index 1111111..2222222 100644
  
      def post(self, request):
          form = LoginForm(request.POST)
-diff --git a/posthog/utils/redirects.py b/posthog/utils/redirects.py
+diff --git a/atlas/utils/redirects.py b/atlas/utils/redirects.py
 new file mode 100644
 index 0000000..3333333
 --- /dev/null
-+++ b/posthog/utils/redirects.py
++++ b/atlas/utils/redirects.py
 @@ -0,0 +1,6 @@
 +LOGIN_PATHS = ("/login", "/signup")
 +
@@ -168,7 +201,18 @@ index 0000000..3333333
 +    return path.split("?")[0].rstrip("/") in LOGIN_PATHS
 `;
 
-const FILES = ["README.md", "package.json", "posthog/views/login.py", "posthog/views/signup.py", "posthog/utils/redirects.py", "posthog/hogql/parser.py", "frontend/src/scenes/authentication/Login.tsx", "rust/hogql/parser/src/lex.rs"];
+const comment = (author: string, body: string) => ({ author, body, createdAt: new Date(now - 7200_000).toISOString(), url: "" });
+let threads: Thread[] = [
+  { id: "t1", path: "atlas/views/login.py", line: 145, side: "RIGHT", resolved: false, outdated: false,
+    comments: [comment("mira", "Does this also catch `/login?next=/login`? The query string would make the comparison miss."), comment("tomas", "Same question for a trailing slash.")],
+    draft: "Yes to both: `is_login_path` drops the query string and any trailing slash before comparing. I added a test for each in `test_login.py`." },
+  { id: "t2", path: "atlas/utils/redirects.py", line: 1, side: "RIGHT", resolved: false, outdated: false,
+    comments: [comment("mira", "Should `/logout` be in here too?")], draft: null },
+  { id: "t3", path: "atlas/tests/test_login.py", line: 88, side: "RIGHT", resolved: true, outdated: true,
+    comments: [comment("tomas", "This test name no longer says what it checks."), comment("george", "Renamed.")], draft: null },
+];
+
+const FILES = ["README.md", "package.json", "atlas/views/login.py", "atlas/views/signup.py", "atlas/utils/redirects.py", "atlas/query/planner.py", "frontend/src/scenes/authentication/Login.tsx", "services/limiter/src/bucket.rs"];
 
 const statuses: Record<string, string> = { c1: "awaiting_permission", c4: "running" };
 
@@ -193,20 +237,52 @@ function reply(chatId: string, text: string) {
   }, 60 * words.length + 200);
 }
 
+let mcpServers: { name: string; config: Record<string, unknown> }[] = [
+  { name: "grafana", config: { command: "/Users/dev/.local/bin/mcp-grafana", env: { GRAFANA_URL: "https://grafana.example.com", GRAFANA_API_KEY: "glsa_example" } } },
+  { name: "atlas-local", config: { type: "http", url: "http://localhost:8787/mcp", headers: { Authorization: "Bearer example" } } },
+  { name: "sentry", config: { type: "http", url: "https://mcp.sentry.dev/mcp" } },
+];
+
 const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
   get_state: () => ({
     repos, workspaces, chats, statuses, prs, inbox,
+    background: {
+      c2: [
+        { id: "a1", kind: "local_agent", description: "Survey the query language surface", progress: "Reading the grammar and the function registry", startedAt: Date.now() - 4 * 60_000 },
+        { id: "a2", kind: "local_agent", description: "Mine Slack for things users could not express", progress: null, startedAt: Date.now() - 20_000 },
+      ],
+    },
     groups: [{ id: "g1", name: "Login fixes" }],
-    settings: { useApiKey: false, editor: "code" },
-    problems: { inbox: "GitHub: HTTP 401: Bad credentials (https://api.github.com/search/issues)" },
-    claudeFastRefused: "extra usage is turned off for this account",
+    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "" },
+    problems: {},
+    claudeFastRefused: null,
   }),
   get_transcript: ({ chatId }) => transcripts[chatId as string] ?? [],
-  get_diff: () => ({ base: "abc", diff: DIFF, uncommitted: ["posthog/utils/redirects.py"], unpushed: 2 }),
+  get_diff: () => ({ base: "abc", diff: DIFF, uncommitted: ["atlas/utils/redirects.py"], unpushed: 2 }),
+  create_quick_chat: ({ repoId }) => {
+    const created = chat("q" + Date.now(), { repoId: repoId as string, cwd: "/Users/dev/code/atlas", title: null });
+    chats.push(created);
+    return created;
+  },
+  pr_threads: ({ ownerId }) => (ownerId === "w1" ? threads : []),
+  reply_to_thread: ({ threadId, body, resolve }) => {
+    threads = threads.map((t) =>
+      t.id !== threadId ? t : { ...t, resolved: t.resolved || Boolean(resolve), comments: body ? [...t.comments, comment("george", body as string)] : t.comments },
+    );
+  },
+  submit_review: () => null,
+  post_review: ({ chatId, repo, number, verdict }) => {
+    const event = { type: "productor_review_posted", repo, number, verdict };
+    transcripts[chatId as string]?.push(event);
+    emit("agent-event", { chatId, event });
+  },
+  start_link_review: () => ["q2"],
+  list_voices: () => ["Samantha", "Daniel", "Karen", "Zoe (Premium)"],
+  preview_voice: () => null,
   list_files: () => FILES,
   list_chat_files: () => FILES,
   read_file: ({ path }) => `# ${path}\n\ndef example():\n    return "mock file contents"\n`,
-  agent_defaults: () => ({ claudeModel: "opus", codexModel: "gpt-6", codexFast: true }),
+  agent_defaults: () => ({ claudeModel: "opus", codexModel: "gpt-5", codexFast: true }),
   search_chats: ({ query }) => [{ chatId: "c1", who: "agent", snippet: `…the loop is fixed, with one test matching “${query}”…` }],
   send_message: ({ chatId, text }) => void reply(chatId as string, text as string),
   term_open: () => {
@@ -215,8 +291,8 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
     return id;
   },
   my_pull_requests: () => [
-    { repo: "posthog/posthog", number: 113394, title: "fix(auth): stop the login redirect loop", url: "https://github.com/posthog/posthog/pull/113394", draft: false, updatedAt: new Date(now - 1800_000).toISOString() },
-    { repo: "posthog/posthog", number: 112578, title: "feat(hogql): add flagged experimental query sharing", url: "https://github.com/posthog/posthog/pull/112578", draft: true, updatedAt: new Date(now - 86_400_000).toISOString() },
+    { repo: "northwind/atlas", number: 113394, title: "fix(auth): stop the login redirect loop", url: "https://github.com/northwind/atlas/pull/113394", draft: false, updatedAt: new Date(now - 1800_000).toISOString() },
+    { repo: "northwind/atlas", number: 112578, title: "feat(query): share cached plans behind a flag", url: "https://github.com/northwind/atlas/pull/112578", draft: true, updatedAt: new Date(now - 86_400_000).toISOString() },
     { repo: "someone/elsewhere", number: 12, title: "docs: fix a typo in the readme", url: "https://github.com/someone/elsewhere/pull/12", draft: false, updatedAt: new Date(now - 4 * 86_400_000).toISOString() },
   ],
   health: () => [
@@ -227,9 +303,30 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
   ],
   storage: () => [
     { workspaceId: "w1", name: "havana", path: "/Users/dev/productor/workspaces/havana", kb: 7_024_000 },
-    { workspaceId: null, name: "posthog (shared read-only checkout)", path: "/Users/dev/productor/quick/posthog", kb: 6_900_000 },
+    { workspaceId: null, name: "atlas (shared read-only checkout)", path: "/Users/dev/productor/quick/atlas", kb: 6_900_000 },
     { workspaceId: "w4", name: "nairobi", path: "/Users/dev/productor/workspaces/nairobi", kb: 48_200 },
   ],
+  mcp_servers: () => mcpServers,
+  mcp_check: () =>
+    new Promise((done) =>
+      setTimeout(
+        () =>
+          done([
+            ...mcpServers.map((s, i) => ({ name: s.name, target: "", state: ["connected", "failed", "needs_auth"][i % 3], detail: i % 3 === 1 ? "ECONNREFUSED: Unable to connect." : "" })),
+            { name: "claude.ai Slack", target: "https://mcp.slack.com/mcp", state: "connected", detail: "" },
+            { name: "claude.ai Linear", target: "https://mcp.linear.app/mcp", state: "needs_auth", detail: "" },
+            { name: "plugin:engineering:gmail", target: "(HTTP)", state: "off", detail: "Not configured" },
+          ]),
+        1200,
+      ),
+    ),
+  mcp_save: ({ name, config, replaces }) => {
+    mcpServers = [...mcpServers.filter((s) => s.name !== replaces), { name: name as string, config: config as Record<string, unknown> }];
+  },
+  mcp_remove: ({ name }) => {
+    mcpServers = mcpServers.filter((s) => s.name !== name);
+  },
+  mcp_login: () => new Promise((done) => setTimeout(done, 1500)),
   "plugin:dialog|confirm": () => true,
   "plugin:dialog|open": () => null,
   "plugin:notification|is_permission_granted": () => true,

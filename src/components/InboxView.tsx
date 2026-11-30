@@ -18,8 +18,8 @@ type Sort = "updated" | "oldest" | "requested" | "repo" | "author";
 
 interface Filters {
   text: string;
-  /** Who the review was asked of. */
-  asked: "all" | "me" | "team";
+  /** Who the review was asked of: "all", "me", "team", or "team:<name>" for one team. */
+  asked: string;
   repo: string;
   review: "all" | "none" | "started" | "unread";
   hideBots: boolean;
@@ -51,6 +51,7 @@ const isBot = (item: InboxItem) => item.author.endsWith("[bot]");
 function matches(item: InboxItem, f: Filters): boolean {
   if (f.asked === "me" && !item.direct) return false;
   if (f.asked === "team" && item.direct) return false;
+  if (f.asked.startsWith("team:") && !(item.teams ?? []).includes(f.asked.slice("team:".length))) return false;
   if (f.repo !== "all" && item.repo !== f.repo) return false;
   if (f.review === "none" && item.chatId) return false;
   if (f.review === "started" && !item.chatId) return false;
@@ -107,7 +108,13 @@ export function InboxView() {
   const all = useMemo(() => inbox.filter((i) => !i.dismissed), [inbox]);
   const repos = useMemo(() => [...new Set(all.map((i) => i.repo))].sort(), [all]);
   // A remembered repository filter may name one with nothing waiting any more.
-  const active = repos.includes(filters.repo) ? filters : { ...filters, repo: "all" };
+  const teams = useMemo(() => [...new Set(all.flatMap((i) => i.teams ?? []))].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" })), [all]);
+  const active = {
+    ...filters,
+    repo: repos.includes(filters.repo) ? filters.repo : "all",
+    // A team that no longer has anything waiting falls back to everything.
+    asked: !filters.asked.startsWith("team:") || teams.includes(filters.asked.slice(5)) ? filters.asked : "all",
+  };
   const items = useMemo(
     () => all.filter((i) => matches(i, active)).sort(COMPARE[active.sort]),
     [all, active],
@@ -156,11 +163,20 @@ export function InboxView() {
           <select
             aria-label="Who the review was asked of"
             value={active.asked}
-            onChange={(e) => update({ asked: e.target.value as Filters["asked"] })}
+            onChange={(e) => update({ asked: e.target.value })}
           >
             <option value="all">Asked of anyone</option>
             <option value="me">Asked of me</option>
-            <option value="team">Asked of my team</option>
+            <option value="team">Asked of my teams</option>
+            {teams.length > 0 && (
+              <optgroup label="Asked of one team">
+                {teams.map((team) => (
+                  <option key={team} value={`team:${team}`}>
+                    {team}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
           {repos.length > 1 && (
             <select
@@ -233,11 +249,18 @@ export function InboxView() {
                   </span>
                   <span className="inbox-meta">
                     <span>
-                      {item.repo} #{item.number} · by {item.author}
+                      {item.number > 0 ? `${item.repo} #${item.number}` : item.url}
+                      {item.author && ` · by ${item.author}`}
                       {item.updatedAt && ` · ${ago(item.updatedAt)}`}
                     </span>
                     <span className={"chip" + (item.direct ? " direct" : "")}>
-                      {item.direct ? "Asked of you" : "Asked of your team"}
+                      {item.source === "link"
+                        ? "You asked for this"
+                        : item.direct
+                        ? "Asked of you"
+                        : item.teams?.length
+                          ? `Asked of ${item.teams.join(", ")}`
+                          : "Asked of your team"}
                     </span>
                     <span className={`chip ${item.status}`}>{STATUS[item.status].label}</span>
                     {prOf(item) &&

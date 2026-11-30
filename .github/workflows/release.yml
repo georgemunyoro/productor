@@ -1,0 +1,93 @@
+# Builds a signed, notarized Productor for Apple silicon and attaches it to a
+# draft GitHub release. Push a tag that matches the version in
+# src-tauri/tauri.conf.json, e.g. `git tag v0.2.0 && git push origin v0.2.0`,
+# then check the draft and publish it. Publishing is what makes running copies
+# offer the update, since they read releases/latest/download/latest.json.
+#
+# Repository secrets it needs:
+#   APPLE_CERTIFICATE            base64 of the Developer ID Application .p12
+#   APPLE_CERTIFICATE_PASSWORD   the password the .p12 was exported with
+#   APPLE_SIGNING_IDENTITY       "Developer ID Application: Name (TEAMID)"
+#   APPLE_ID                     Apple ID email, for notarization
+#   APPLE_PASSWORD               an app-specific password for that Apple ID
+#   APPLE_TEAM_ID                the 10-character team ID
+#   TAURI_SIGNING_PRIVATE_KEY    contents of ~/.tauri/productor.key, which signs updates
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD   empty unless the key was made with one
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build, e.g. v0.2.0 (it must already exist)
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Check the tag matches the app's version
+        run: |
+          app=$(jq -r .version src-tauri/tauri.conf.json)
+          if [ "v$app" != "$TAG" ]; then
+            echo "::error::Tag $TAG doesn't match version $app in src-tauri/tauri.conf.json"
+            exit 1
+          fi
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - run: pnpm install --frozen-lockfile
+
+      - uses: oven-sh/setup-bun@v2
+
+      - run: pnpm test
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ env.TAG }}
+          releaseName: Productor ${{ env.TAG }}
+          releaseBody: Download the .dmg below, open it and drag Productor to Applications. Requires a Mac with Apple silicon.
+          releaseDraft: true
+          includeUpdaterJson: true
+          args: --target aarch64-apple-darwin

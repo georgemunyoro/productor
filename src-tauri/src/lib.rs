@@ -3,7 +3,12 @@ mod codex;
 mod files;
 mod fork;
 mod git;
+mod naming;
+mod reviews;
+mod videos;
+pub(crate) mod history;
 mod inbox;
+mod mcp;
 mod pr;
 mod store;
 mod terminal;
@@ -41,7 +46,7 @@ pub fn now_ms() -> u64 {
 }
 
 /// Root of everything Productor checks out: `~/productor` unless overridden.
-fn productor_dir() -> Result<PathBuf, String> {
+pub(crate) fn productor_dir() -> Result<PathBuf, String> {
     if let Ok(dir) = std::env::var("PRODUCTOR_HOME") {
         return Ok(PathBuf::from(dir));
     }
@@ -61,6 +66,8 @@ pub enum Start {
 
 /// A point in another workspace's history to start a new workspace from.
 pub struct StartPoint {
+    /// Where the source workspace is checked out, to clone from.
+    pub source_path: Option<String>,
     /// Per-turn snapshot commit holding the full working tree at that point.
     pub snapshot_sha: String,
     pub base_sha: Option<String>,
@@ -106,6 +113,7 @@ fn get_state(state: State<AppState>) -> Value {
         "prs": state.prs.all(),
         "statuses": state.agents.statuses(),
         "permissions": state.agents.pending(),
+        "background": state.agents.background(),
         "problems": *state.problems.lock().unwrap(),
         "claudeFastRefused": agent::fast_refused(),
     })
@@ -200,13 +208,15 @@ pub(crate) async fn make_workspace(state: &AppState, repo_id: &str, from: Start)
             // lay the snapshot's files over it as uncommitted changes, which
             // is what they were in the original worktree.
             let head = git::git(&repo_path, &["rev-parse", &format!("{}^", from.snapshot_sha)]).await?;
-            git::git(&repo_path, &["worktree", "add", "--no-track", "-b", &branch, &path_str, &head]).await?;
+            let seed = seed_for(state, &repo, from.source_path.as_deref()).await;
+            git::add_worktree(&repo_path, &path, &["--no-track", "-b", &branch], &head, seed.as_deref()).await?;
             git::git(&path, &["read-tree", "--reset", "-u", &from.snapshot_sha]).await?;
             git::git(&path, &["reset", "--quiet"]).await?;
             (from.base_sha, from.group_id)
         }
         Start::Commit(sha) => {
-            git::git(&repo_path, &["worktree", "add", "--no-track", "-b", &branch, &path_str, &sha]).await?;
+            let seed = seed_for(state, &repo, None).await;
+            git::add_worktree(&repo_path, &path, &["--no-track", "-b", &branch], &sha, seed.as_deref()).await?;
             // The changes panel compares against where this commit left the
             // default branch, which is what the pull request changed.
             let default = git::default_base(&repo_path).await.unwrap_or_default();
@@ -214,7 +224,8 @@ pub(crate) async fn make_workspace(state: &AppState, repo_id: &str, from: Start)
         }
         Start::Default => {
             let base = fresh_base(&repo_path).await?;
-            git::git(&repo_path, &["worktree", "add", "--no-track", "-b", &branch, &path_str, &base]).await?;
+            let seed = seed_for(state, &repo, None).await;
+            git::add_worktree(&repo_path, &path, &["--no-track", "-b", &branch], &base, seed.as_deref()).await?;
             (git::git(&repo_path, &["rev-parse", &base]).await.ok(), None)
         }
     };
@@ -241,6 +252,27 @@ pub(crate) async fn make_workspace(state: &AppState, repo_id: &str, from: Start)
     store.data.workspaces.push(workspace.clone());
     store.save()?;
     Ok(workspace)
+}
+
+/// A checkout of the repository that a new workspace can be cloned from, so
+/// it shares the dependencies and build output already there. `prefer` is
+/// used if given (the workspace being forked, say); otherwise the newest
+/// live workspace, then the repository's own checkout.
+async fn seed_for(state: &AppState, repo: &Repo, prefer: Option<&str>) -> Option<PathBuf> {
+    let candidates: Vec<String> = {
+        let store = state.store.lock().unwrap();
+        if !store.data.settings.share_checkouts {
+            return None;
+        }
+        let mut live: Vec<&Workspace> = store.data.workspaces.iter().filter(|w| w.repo_id == repo.id && !w.archived).collect();
+        live.sort_by_key(|w| std::cmp::Reverse(w.created_at));
+        prefer.map(String::from).into_iter().chain(live.into_iter().map(|w| w.path.clone())).collect()
+    };
+    if let Some(path) = candidates.into_iter().map(PathBuf::from).find(|p| p.join(".git").exists()) {
+        return Some(path);
+    }
+    let own = PathBuf::from(&repo.path);
+    (!is_bare(&own).await && own.join(".git").exists()).then_some(own)
 }
 
 /// Fetches and returns the ref or commit new work should start from.
@@ -565,7 +597,38 @@ fn rename_chat(state: State<AppState>, chat_id: String, title: String) -> Result
         return Err("A chat needs a name.".into());
     }
     let mut store = state.store.lock().unwrap();
-    store.chat_mut(&chat_id).ok_or("chat not found")?.title = Some(title);
+    let chat = store.chat_mut(&chat_id).ok_or("chat not found")?;
+    chat.title = Some(title);
+    chat.auto_title = false;
+    store.save()
+}
+
+/// Starts reviews of what pasted text links to: pull requests, or a Slack
+/// thread pointing at some. Returns the review chats' ids.
+#[tauri::command]
+async fn start_link_review(app: AppHandle, text: String, repo_id: Option<String>) -> Result<Vec<String>, String> {
+    reviews::start_from_text(&app, &text, repo_id.as_deref()).await
+}
+
+/// Posts a review an agent wrote, as the user edited it, to GitHub.
+#[tauri::command]
+async fn post_review(
+    app: AppHandle,
+    chat_id: String,
+    repo: String,
+    number: i64,
+    verdict: String,
+    body: String,
+    comments: Vec<reviews::LineComment>,
+) -> Result<(), String> {
+    reviews::post(&app, &chat_id, &repo, number, &verdict, &body, &comments).await
+}
+
+/// Sets a chat aside as done, or brings it back.
+#[tauri::command]
+fn set_chat_finished(state: State<AppState>, chat_id: String, finished: bool) -> Result<(), String> {
+    let mut store = state.store.lock().unwrap();
+    store.chat_mut(&chat_id).ok_or("chat not found")?.finished = finished;
     store.save()
 }
 
@@ -751,12 +814,13 @@ async fn open_pr_workspace(state: State<'_, AppState>, repo: String, number: i64
     };
     let path = parent.join(&dir);
     let path_str = path.to_string_lossy().to_string();
+    let seed = seed_for(&state, &repo, None).await;
     if branch == head && exists {
         // The local branch may be behind what was just fetched.
-        git::git(&repo_path, &["worktree", "add", &path_str, &branch]).await?;
+        git::add_worktree(&repo_path, &path, &[], &branch, seed.as_deref()).await?;
         let _ = git::git(&path, &["merge", "--ff-only", "--quiet", &tip]).await;
     } else {
-        git::git(&repo_path, &["worktree", "add", "--no-track", "-B", &branch, &path_str, &tip]).await?;
+        git::add_worktree(&repo_path, &path, &["--no-track", "-B", &branch], &tip, seed.as_deref()).await?;
     }
     let _ = git::git(&repo_path, &["config", &format!("branch.{branch}.remote"), "origin"]).await;
     let _ = git::git(&repo_path, &["config", &format!("branch.{branch}.merge"), &format!("refs/heads/{head}")]).await;
@@ -830,6 +894,48 @@ async fn health() -> Vec<Value> {
     ]
 }
 
+/// The MCP servers in Claude Code's own configuration that the user can
+/// change from here.
+#[tauri::command]
+fn mcp_servers() -> Vec<Value> {
+    mcp::servers(None)
+}
+
+/// How every MCP server Claude Code knows of is doing. Slow: it connects to
+/// each one.
+#[tauri::command]
+async fn mcp_check() -> Result<Vec<Value>, String> {
+    mcp::check(None).await
+}
+
+/// Agents load their servers when their process starts; idle ones start
+/// again on their next message, with the servers as they are now.
+fn reload_mcp(state: &AppState) {
+    state.agents.reap_idle(std::time::Duration::ZERO);
+}
+
+#[tauri::command]
+async fn mcp_save(state: State<'_, AppState>, name: String, config: Value, replaces: Option<String>) -> Result<(), String> {
+    mcp::save(&name, &config, replaces.as_deref(), None).await?;
+    reload_mcp(&state);
+    Ok(())
+}
+
+#[tauri::command]
+async fn mcp_remove(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    mcp::remove(&name, None).await?;
+    reload_mcp(&state);
+    Ok(())
+}
+
+/// Signs in to a server in the browser; returns once that is finished.
+#[tauri::command]
+async fn mcp_login(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    mcp::login(name).await?;
+    reload_mcp(&state);
+    Ok(())
+}
+
 /// How much disk each workspace and shared checkout takes, in kilobytes.
 #[tauri::command]
 async fn storage(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
@@ -862,8 +968,31 @@ async fn refresh_pr(app: AppHandle, workspace_id: String) -> Result<(), String> 
 /// Asks a workspace's agent to open its pull request, fix its CI, or
 /// address its review comments.
 #[tauri::command]
-fn pr_action(app: AppHandle, workspace_id: String, chat_id: Option<String>, action: String) -> Result<(), String> {
-    pr::act(&app, &workspace_id, chat_id, &action)
+async fn pr_action(app: AppHandle, workspace_id: String, chat_id: Option<String>, action: String) -> Result<(), String> {
+    // The agent is handed the threads themselves, so its replies can be
+    // matched back to them.
+    let threads = if action == "address_comments" { pr::threads(&app, &workspace_id).await.ok() } else { None };
+    pr::act(&app, &workspace_id, chat_id, &action, threads.as_deref())
+}
+
+/// The review threads on a workspace's pull request, each with the reply
+/// its agent has drafted, if any.
+#[tauri::command]
+async fn pr_threads(app: AppHandle, owner_id: String) -> Result<Vec<pr::Thread>, String> {
+    pr::threads(&app, &owner_id).await
+}
+
+/// Posts a reply to a review thread on GitHub, optionally resolving it.
+#[tauri::command]
+async fn reply_to_thread(app: AppHandle, owner_id: String, thread_id: String, body: String, resolve: bool) -> Result<(), String> {
+    pr::reply(&app, &owner_id, &thread_id, &body, resolve).await
+}
+
+/// Submits a review of a pull request to GitHub: a verdict, an overall
+/// comment and comments on individual lines.
+#[tauri::command]
+async fn submit_review(app: AppHandle, owner_id: String, verdict: String, body: String, comments: Vec<pr::LineComment>) -> Result<(), String> {
+    pr::submit_review(&app, &owner_id, &verdict, &body, comments).await
 }
 
 /// Turns on or off the agent looking after a workspace's pull request unasked.
@@ -896,9 +1025,54 @@ fn open_url(url: String) -> Result<(), String> {
     std::process::Command::new("open").arg(&url).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// The voices agents can narrate with.
+#[tauri::command]
+fn list_voices() -> Vec<String> {
+    videos::voices()
+}
+
+/// Says a sentence in a voice, so the user can hear it before choosing it.
+#[tauri::command]
+fn preview_voice(voice: String) -> Result<(), String> {
+    let mut say = std::process::Command::new("say");
+    if !voice.trim().is_empty() {
+        say.args(["-v", voice.trim()]);
+    }
+    say.arg("This is how your explainer videos will sound.").spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The bytes of a video an agent made, for the chat to play from memory.
+/// Streaming it through the webview's asset protocol crashed the app: the
+/// player cancels range requests as it seeks or unmounts, and answering a
+/// cancelled request from a background thread aborts the process.
+#[tauri::command]
+async fn read_video(path: String) -> Result<tauri::ipc::Response, String> {
+    if !videos::is_video(&path) {
+        return Err("Only videos agents made here can be played.".into());
+    }
+    let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+    if size > 300 * 1024 * 1024 {
+        return Err("This video is too large to play here; open it in QuickTime.".into());
+    }
+    std::fs::read(&path).map(tauri::ipc::Response::new).map_err(|e| e.to_string())
+}
+
+/// Opens a video an agent made in the user's video player.
+#[tauri::command]
+fn open_video(path: String) -> Result<(), String> {
+    if !videos::is_video(&path) {
+        return Err("Only videos agents made here can be opened.".into());
+    }
+    std::process::Command::new("open").arg(&path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn delete_chat(state: State<AppState>, chat_id: String) -> Result<(), String> {
     state.agents.stop(&chat_id);
+    // Its videos go with it; nothing else refers to them.
+    if let Ok(dir) = videos::dir(&chat_id) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     let mut store = state.store.lock().unwrap();
     store.data.chats.retain(|c| c.id != chat_id);
     store.delete_events(&chat_id);
@@ -928,7 +1102,14 @@ async fn restore_workspace(state: State<'_, AppState>, workspace_id: String) -> 
         return Err(format!("{} already exists.", workspace.path));
     }
     let _ = git::git(repo_path, &["worktree", "prune"]).await;
-    git::git(repo_path, &["worktree", "add", &workspace.path, &workspace.branch]).await?;
+    let seed = {
+        let repo = state.store.lock().unwrap().data.repos.iter().find(|r| r.id == workspace.repo_id).cloned();
+        match repo {
+            Some(repo) => seed_for(&state, &repo, None).await,
+            None => None,
+        }
+    };
+    git::add_worktree(repo_path, path, &[], &workspace.branch, seed.as_deref()).await?;
     // Lay the archived working tree back over the branch, provided the
     // branch has not moved since; otherwise the committed state stands.
     let saved = archive_ref(&workspace_id);
@@ -1124,9 +1305,16 @@ fn set_setup_script(state: State<AppState>, repo_id: String, script: Option<Stri
 }
 
 #[tauri::command]
-fn set_settings(state: State<AppState>, settings: store::Settings) -> Result<(), String> {
+fn set_settings(app: AppHandle, state: State<AppState>, settings: store::Settings) -> Result<(), String> {
     let mut store = state.store.lock().unwrap();
-    let restart_agents = store.data.settings.use_api_key != settings.use_api_key;
+    // The login and the standing review rules are fixed when an agent's
+    // process starts; idle ones restart with the new ones on their next message.
+    let old = &store.data.settings;
+    let restart_agents = old.use_api_key != settings.use_api_key
+        || old.review_rules != settings.review_rules
+        || old.review_auto_post != settings.review_auto_post
+        || old.voice != settings.voice;
+    let turned_on_full_auto = settings.full_auto && !store.data.settings.full_auto;
     store.data.settings = settings;
     store.data.settings.editor = store.data.settings.editor.trim().to_string();
     store.save()?;
@@ -1134,6 +1322,9 @@ fn set_settings(state: State<AppState>, settings: store::Settings) -> Result<(),
     // Which login Claude Code uses is fixed when its process starts.
     if restart_agents {
         state.agents.reap_idle(std::time::Duration::ZERO);
+    }
+    if turned_on_full_auto {
+        agent::allow_all_pending(&app);
     }
     Ok(())
 }
@@ -1311,6 +1502,11 @@ fn inherit_shell_path() {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Serves the user's chat history to an agent over stdio; see `history`.
+pub fn serve_history(dir: PathBuf, own_chat: Option<String>) {
+    history::serve(dir, own_chat)
+}
+
 pub fn run() {
     inherit_shell_path();
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -1326,6 +1522,8 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .on_window_event(|window, event| {
             // Closing the window quits the app and stops its agents mid-turn,
             // so check first when any are working.
@@ -1355,6 +1553,10 @@ pub fn run() {
                 });
         })
         .setup(|app| {
+            if let Ok(videos) = videos::root() {
+                let _ = std::fs::create_dir_all(&videos);
+                let _ = videos::install_helper();
+            }
             let dir = app.path().app_data_dir()?;
             let store = Store::load(dir);
             store.mark_interrupted();
@@ -1366,6 +1568,7 @@ pub fn run() {
                 problems: Default::default(),
             });
             inbox::start(app.handle().clone());
+            naming::start(app.handle().clone());
             pr::start(app.handle().clone());
             // Shut down agent processes that have sat unused for a while.
             let reaper = app.handle().clone();
@@ -1388,6 +1591,9 @@ pub fn run() {
             set_chat_agent,
             set_chat_options,
             rename_chat,
+            set_chat_finished,
+            start_link_review,
+            post_review,
             rename_workspace,
             save_attachment,
             list_chat_files,
@@ -1407,11 +1613,23 @@ pub fn run() {
             start_review,
             refresh_inbox,
             open_url,
+            open_video,
+            read_video,
+            list_voices,
+            preview_voice,
             refresh_pr,
+            pr_threads,
+            reply_to_thread,
+            submit_review,
             my_pull_requests,
             open_pr_workspace,
             set_auto_push,
             health,
+            mcp_servers,
+            mcp_check,
+            mcp_save,
+            mcp_remove,
+            mcp_login,
             storage,
             pr_action,
             set_auto_pr,

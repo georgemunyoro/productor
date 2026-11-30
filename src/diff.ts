@@ -99,3 +99,12 @@ export function parseDiff(text: string): DiffFile[] {
   for (const f of files) if (f.status !== "renamed" && f.oldPath === f.path) delete f.oldPath;
   return files;
 }
+
+/** Whether a file's diff shows the given line of its new or old version. */
+export function showsLine(file: DiffFile, side: "new" | "old", line: number): boolean {
+  return file.hunks.some((hunk) =>
+    hunk.lines.some((l) =>
+      side === "old" ? l.kind === "del" && l.oldNo === line : l.kind !== "del" && l.newNo === line,
+    ),
+  );
+}

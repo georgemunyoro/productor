@@ -3,6 +3,7 @@ import { api } from "../api";
 import { useStore } from "../store";
 import type { HealthCheck, Repo, StorageEntry } from "../types";
 import { useUi, type Theme } from "../ui";
+import { McpSettings } from "./McpSettings";
 import { SidebarToggle } from "./SidebarToggle";
 
 const SHORTCUTS: [string, string][] = [
@@ -128,9 +129,9 @@ function Storage() {
     <section className="form">
       <h2>Storage</h2>
       <span className="hint">
-        Every workspace is a full checkout of its repository, so large repositories add up.
         Archiving a workspace frees its space; its branch and uncommitted work are kept and it can
-        be restored below.
+        be restored below. Sizes count shared files in full, so workspaces that share a checkout
+        take less than the total suggests.
       </span>
       {entries && (
         <ul className="member-list">
@@ -228,12 +229,54 @@ export function SettingsView() {
             />
           </section>
 
+          <McpSettings />
+
           <section className="form">
             <h2>Repositories</h2>
             {repos.length === 0 && <span className="hint">No repositories added yet.</span>}
             {repos.map((repo) => (
               <RepoScripts key={repo.id} repo={repo} />
             ))}
+          </section>
+
+          <ReviewRules />
+
+          <VoicePicker />
+
+          <section className="form">
+            <h2>Permissions</h2>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={settings.fullAuto}
+                onChange={(e) => setSettings({ ...settings, fullAuto: e.target.checked })}
+              />
+              Full auto: never ask before using a tool
+            </label>
+            <span className="hint">
+              Agents edit files, run commands, push, merge and use your connected apps (Slack,
+              Notion and the rest) without asking, in workspaces, quick chats and reviews alike.
+              Questions they ask you and plans they put up for approval still wait for you.
+              Turning it on also approves anything waiting now.
+            </span>
+          </section>
+
+          <section className="form">
+            <h2>Workspaces</h2>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={settings.shareCheckouts}
+                onChange={(e) => setSettings({ ...settings, shareCheckouts: e.target.checked })}
+              />
+              Start new workspaces from a copy of an existing checkout
+            </label>
+            <span className="hint">
+              A new workspace begins with the installed dependencies and build output of another
+              checkout of the same repository, so there is usually nothing to install. The copy
+              shares disk space with the original until either side changes a file. Off, each
+              workspace starts as a plain checkout.
+            </span>
           </section>
 
           <Storage />
@@ -281,5 +324,84 @@ export function SettingsView() {
         </div>
       </div>
     </div>
+  );
+}
+
+/** How the user wants pull requests reviewed. Saved when the box loses focus. */
+function ReviewRules() {
+  const settings = useStore((s) => s.settings);
+  const setSettings = useStore((s) => s.setSettings);
+  const [rules, setRules] = useState(settings.reviewRules);
+  useEffect(() => setRules(settings.reviewRules), [settings.reviewRules]);
+  return (
+    <section className="form">
+      <h2>Reviews</h2>
+      <label htmlFor="review-rules">Your review rules</label>
+      <textarea
+        id="review-rules"
+        rows={5}
+        value={rules}
+        onChange={(e) => setRules(e.target.value)}
+        onBlur={() => rules !== settings.reviewRules && void setSettings({ ...settings, reviewRules: rules })}
+      />
+      <span className="hint">
+        Every review follows these: the ones you start with Review (⌘R), the ones from your inbox, and any chat where
+        you ask an agent to review a pull request.
+      </span>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={settings.reviewAutoPost}
+          onChange={(e) => setSettings({ ...settings, reviewAutoPost: e.target.checked })}
+        />
+        Post reviews to GitHub without asking
+      </label>
+      <span className="hint">
+        Off, the review page shows exactly what would be posted, and one click posts it. On, the agent approves or
+        comments by itself as your rules say.
+      </span>
+    </section>
+  );
+}
+
+/** The voice agents narrate videos and read aloud with. */
+function VoicePicker() {
+  const settings = useStore((s) => s.settings);
+  const setSettings = useStore((s) => s.setSettings);
+  const [voices, setVoices] = useState<string[]>([]);
+  useEffect(() => {
+    api.listVoices().then(setVoices, () => setVoices([]));
+  }, []);
+  const better = voices.some((v) => v.includes("(Premium)") || v.includes("(Enhanced)"));
+  return (
+    <section className="form">
+      <h2>Narration</h2>
+      <label htmlFor="voice">Voice for videos and read-aloud</label>
+      <div className="row">
+        <select
+          id="voice"
+          value={settings.voice}
+          onChange={(e) => setSettings({ ...settings, voice: e.target.value })}
+        >
+          <option value="">Best installed</option>
+          {voices.map((voice) => (
+            <option key={voice} value={voice}>
+              {voice}
+            </option>
+          ))}
+        </select>
+        <button
+          className="button small"
+          onClick={() => api.previewVoice(settings.voice).catch(useStore.getState().reportError)}
+        >
+          Listen
+        </button>
+      </div>
+      <span className="hint">
+        {better
+          ? "Premium and Enhanced voices sound the most natural."
+          : "These are macOS's basic voices. For a much more natural one, download a Premium voice such as Zoe or Ava in System Settings → Accessibility → Spoken Content → System voice → Manage Voices, then pick it here."}
+      </span>
+    </section>
   );
 }

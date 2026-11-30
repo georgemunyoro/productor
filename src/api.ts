@@ -8,13 +8,18 @@ import type {
   Group,
   HealthCheck,
   InboxItem,
+  McpServer,
+  McpStatus,
   MyPullRequest,
+  BackgroundTask,
   PermissionRequest,
   PrAction,
   PrStatus,
   Repo,
   SearchHit,
   Settings,
+  Thread,
+  Verdict,
   StorageEntry,
   Workspace,
 } from "./types";
@@ -37,6 +42,8 @@ export interface AppSnapshot {
   statuses: Record<string, ChatStatus>;
   /** Requests each chat's agent is waiting on the user for. */
   permissions?: Record<string, PermissionRequest[]>;
+  /** Work each chat's agent left running in the background. */
+  background?: Record<string, BackgroundTask[]>;
   /** Background work that is currently failing, by what it is. */
   problems?: Record<string, string>;
   /** Why Claude Code refused fast mode, once it has. */
@@ -56,6 +63,7 @@ export const api = {
     invoke<{ workspace: Workspace; chat: Chat }>("promote_chat", { chatId }),
   deleteChat: (chatId: string) => invoke<void>("delete_chat", { chatId }),
   renameChat: (chatId: string, title: string) => invoke<void>("rename_chat", { chatId, title }),
+  setChatFinished: (chatId: string, finished: boolean) => invoke<void>("set_chat_finished", { chatId, finished }),
   renameWorkspace: (workspaceId: string, name: string) =>
     invoke<void>("rename_workspace", { workspaceId, name }),
   setChatAgent: (chatId: string, agent: AgentKind) =>
@@ -69,10 +77,33 @@ export const api = {
   startReview: (itemId: string) => invoke<string>("start_review", { itemId }),
   refreshInbox: () => invoke<void>("refresh_inbox"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
+  openVideo: (path: string) => invoke<void>("open_video", { path }),
+  readVideo: (path: string) => invoke<ArrayBuffer>("read_video", { path }),
+  listVoices: () => invoke<string[]>("list_voices"),
+  previewVoice: (voice: string) => invoke<void>("preview_voice", { voice }),
   /** `id` is a workspace id, or the id of a review chat with no workspace. */
   refreshPr: (id: string) => invoke<void>("refresh_pr", { workspaceId: id }),
   prAction: (workspaceId: string, chatId: string | null, action: PrAction) =>
     invoke<void>("pr_action", { workspaceId, chatId, action }),
+  /** Each entry is a new item, or `{ done: id }` for one already on the list. */
+  prThreads: (ownerId: string) => invoke<Thread[]>("pr_threads", { ownerId }),
+  replyToThread: (ownerId: string, threadId: string, body: string, resolve: boolean) =>
+    invoke<void>("reply_to_thread", { ownerId, threadId, body, resolve }),
+  submitReview: (
+    ownerId: string,
+    verdict: Verdict,
+    body: string,
+    comments: { path: string; line: number; side: "new" | "old"; body: string }[],
+  ) => invoke<void>("submit_review", { ownerId, verdict, body, comments }),
+  startLinkReview: (text: string, repoId: string | null) => invoke<string[]>("start_link_review", { text, repoId }),
+  postReview: (
+    chatId: string,
+    repo: string,
+    number: number,
+    verdict: Verdict,
+    body: string,
+    comments: { path: string; line: number; body: string }[],
+  ) => invoke<void>("post_review", { chatId, repo, number, verdict, body, comments }),
   setAutoPr: (workspaceId: string, enabled: boolean) =>
     invoke<void>("set_auto_pr", { workspaceId, enabled }),
   mergeGroup: (groupId: string) => invoke<string[]>("merge_group", { groupId }),
@@ -83,6 +114,15 @@ export const api = {
     invoke<void>("set_auto_push", { workspaceId, enabled }),
   health: () => invoke<HealthCheck[]>("health"),
   storage: () => invoke<StorageEntry[]>("storage"),
+  mcpServers: () => invoke<McpServer[]>("mcp_servers"),
+  /** Connects to every server, so it takes several seconds. */
+  mcpCheck: () => invoke<McpStatus[]>("mcp_check"),
+  /** `replaces` names the server being changed; null adds a new one. */
+  mcpSave: (name: string, config: Record<string, unknown>, replaces: string | null) =>
+    invoke<void>("mcp_save", { name, config, replaces }),
+  mcpRemove: (name: string) => invoke<void>("mcp_remove", { name }),
+  /** Opens the browser and resolves once the sign-in is finished there. */
+  mcpLogin: (name: string) => invoke<void>("mcp_login", { name }),
   forkChat: (chatId: string, turn: number, withWorktree: boolean) =>
     invoke<{ chat: Chat; workspace: Workspace | null }>("fork_chat", { chatId, turn, withWorktree }),
   createGroup: (name: string) => invoke<Group>("create_group", { name }),

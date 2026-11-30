@@ -1,8 +1,11 @@
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import { api } from "../api";
+import { usePanel } from "../panelStore";
+import { splitReplies, splitReviews, splitVideos, type Video } from "../replies";
+import { ChatContext, ReviewCard } from "./ReviewCard";
 import { useStore } from "../store";
 import type { AgentEvent } from "../types";
 import { CopyButton } from "./CopyButton";
@@ -168,6 +171,8 @@ export function buildItems(events: AgentEvent[]): Item[] {
         error: true,
         text: "This turn was cut off when Productor closed. Use Retry on your message to run it again.",
       });
+    } else if (event.type === "productor_resumed") {
+      items.push({ kind: "notice", key, error: false, text: "Background work finished, so the agent picked this back up" });
     } else if (event.type === "productor_notice") {
       items.push({ kind: "notice", key, error: false, text: event.text });
     } else if (event.type === "productor_error") {
@@ -222,7 +227,7 @@ function ToolRow(props: { item: ToolItem; root: string }) {
           <pre>{JSON.stringify(item.input, null, 2)}</pre>
           {item.steps.length > 0 && (
             <div className="tool-steps">
-              <Items items={item.steps} root={root} />
+              <Items items={item.steps} root={root} nested />
             </div>
           )}
           {item.result !== undefined && (
@@ -265,16 +270,113 @@ const MARKDOWN: Components = {
   ),
 };
 
-const Prose = memo(function Prose({ text, copyable }: { text: string; copyable?: boolean }) {
+const Prose = memo(function Prose(props: { text: string; copyable?: boolean }) {
+  // Replies drafted for review threads are read and sent from the diff.
+  // Each review of a pull request is laid out as a page of its own.
+  // Videos an agent rendered play in place.
+  const { text, drafted, reviews, writing, videos } = useMemo(() => {
+    const replies = splitReplies(props.text);
+    const videos = splitVideos(replies.text);
+    return { ...splitReviews(videos.text), drafted: replies.drafted, videos: videos.videos };
+  }, [props.text]);
   return (
     <div className="prose">
-      {copyable && <CopyButton text={text} className="prose-copy" />}
+      {props.copyable && (
+        <span className="prose-actions">
+          <CopyButton text={props.text} />
+        </span>
+      )}
       <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]} components={MARKDOWN}>
         {text}
       </Markdown>
+      {writing && <p className="working">Writing…</p>}
+      {videos.map((video) => (
+        <VideoCard key={video.path} video={video} />
+      ))}
+      {reviews.map((review, i) => (
+        <ReviewCard key={`${review.repo}#${review.number ?? i}`} review={review} />
+      ))}
+      {drafted > 0 && (
+        <button
+          className="button small drafted-replies"
+          onClick={() => {
+            const panel = usePanel.getState();
+            panel.setTab("changes");
+            if (!panel.open) panel.toggle();
+          }}
+        >
+          Read {drafted === 1 ? "the drafted reply" : `${drafted} drafted replies`} in Changes
+        </button>
+      )}
     </div>
   );
 });
+
+const MIME: Record<string, string> = {
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  m4a: "audio/mp4",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  aiff: "audio/aiff",
+};
+
+/**
+ * Plays from a copy in memory. Streaming the file through the webview's
+ * asset protocol crashed the app whenever the player cancelled a request.
+ */
+function useVideoUrl(path: string, onError: () => void): string | null {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    let made: string | null = null;
+    const type = MIME[path.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream";
+    api.readVideo(path).then(
+      (bytes) => {
+        if (!alive) return;
+        made = URL.createObjectURL(new Blob([bytes], { type }));
+        setUrl(made);
+      },
+      () => alive && onError(),
+    );
+    return () => {
+      alive = false;
+      if (made) URL.revokeObjectURL(made);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [path]);
+  return url;
+}
+
+function VideoCard({ video }: { video: Video }) {
+  const [failed, setFailed] = useState(false);
+  const name = video.path.split("/").pop();
+  // A spoken clip with no pictures gets an audio player.
+  const audio = /\.(m4a|mp3|wav|aiff)$/i.test(video.path);
+  const src = useVideoUrl(video.path, () => setFailed(true));
+  return (
+    <figure className="video-card">
+      {failed ? (
+        <p className="hint">This {audio ? "recording" : "video"} is gone or could not be played.</p>
+      ) : !src ? (
+        <p className="hint">Loading…</p>
+      ) : audio ? (
+        <audio controls preload="metadata" src={src} onError={() => setFailed(true)} />
+      ) : (
+        <video controls preload="metadata" src={src} onError={() => setFailed(true)} />
+      )}
+      <figcaption>
+        <span>{video.title || name}</span>
+        <button
+          className="button small"
+          onClick={() => api.openVideo(video.path).catch(useStore.getState().reportError)}
+        >
+          Open in QuickTime
+        </button>
+      </figcaption>
+    </figure>
+  );
+}
 
 function Thinking({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
@@ -326,12 +428,80 @@ interface Actions {
   lastUserKey?: string;
 }
 
-function Items(props: { items: Item[]; root: string } & Actions) {
-  const { items, root, onFork, canFork, onRetry, onEdit, lastUserKey } = props;
+type Work = { kind: "work"; key: string; items: Item[] };
+
+/**
+ * Folds each run of tool calls (and the thinking between them) into one
+ * unit, so a turn reads as what was said rather than everything that ran.
+ */
+export function groupWork(items: Item[]): (Item | Work)[] {
+  const out: (Item | Work)[] = [];
+  let run: Item[] = [];
+  const flush = () => {
+    // Thinking with no tool calls around it is not worth a group of its own.
+    if (run.some((i) => i.kind === "tool")) out.push({ kind: "work", key: `work.${run[0].key}`, items: run });
+    else out.push(...run);
+    run = [];
+  };
+  for (const item of items) {
+    if (item.kind === "tool" || item.kind === "thinking") run.push(item);
+    else {
+      if (run.length > 0) flush();
+      out.push(item);
+    }
+  }
+  if (run.length > 0) flush();
+  return out;
+}
+
+/** "Read ×3, Grep, Bash": which tools a run used, in order of first use. */
+function toolTally(tools: ToolItem[]): string {
+  const counts = new Map<string, number>();
+  for (const tool of tools) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
+  return [...counts].map(([name, n]) => (n > 1 ? `${name} ×${n}` : name)).join(", ");
+}
+
+/** A run of tool calls, collapsed to a single line until opened. */
+function WorkGroup(props: { items: Item[]; root: string }) {
+  const [open, setOpen] = useState(false);
+  const tools = props.items.filter((i): i is ToolItem => i.kind === "tool");
+  const failed = tools.filter((t) => t.isError).length;
+  const running = tools.find((t) => t.result === undefined);
+  return (
+    <div className={"work" + (open ? " open" : "")}>
+      <button className="work-row" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <span className="chevron" aria-hidden />
+        <span className="work-count">
+          {tools.length} tool call{tools.length === 1 ? "" : "s"}
+        </span>
+        {running ? (
+          <span className="work-detail running">
+            {running.name} {toolSummary(running, props.root)}
+          </span>
+        ) : (
+          <span className="work-detail">{toolTally(tools)}</span>
+        )}
+        {failed > 0 && <span className="work-failed">{failed} failed</span>}
+      </button>
+      {open && (
+        <div className="work-items">
+          <Items items={props.items} root={props.root} nested />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Items(props: { items: Item[]; root: string; nested?: boolean } & Actions) {
+  const { items, root, nested, onFork, canFork, onRetry, onEdit, lastUserKey } = props;
+  // Inside an opened group, or a subagent's steps, every call is listed.
+  const units = nested ? items : groupWork(items);
   return (
     <>
-      {items.map((item) => {
+      {units.map((item) => {
         switch (item.kind) {
+          case "work":
+            return <WorkGroup key={item.key} items={item.items} root={root} />;
           case "user":
             return (
               <div key={item.key} className="user-turn">
@@ -470,7 +640,7 @@ export function Transcript(
   // and whether it is busy), which this stands in for.
   const revision = `${events.length}:${retryable}`;
   return (
-    <>
+    <ChatContext.Provider value={chatId}>
       <History
         key={chatId}
         events={events}
@@ -482,6 +652,6 @@ export function Transcript(
         revision={revision}
       />
       <Streaming chatId={chatId} />
-    </>
+    </ChatContext.Provider>
   );
 }

@@ -8,7 +8,7 @@
 
 use crate::store::{LinkedPr, Workspace};
 use crate::{agent, AppState};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -196,15 +196,41 @@ fn fix_ci_prompt(pr: &PrStatus) -> String {
     )
 }
 
-fn address_comments_prompt(pr: &PrStatus) -> String {
+/// Marks the block in an agent's message that holds its drafted replies.
+const REPLIES_FENCE: &str = "```productor-replies";
+
+fn address_comments_prompt(pr: &PrStatus, threads: Option<&[Thread]>) -> String {
+    let open: Vec<&Thread> = threads.unwrap_or_default().iter().filter(|t| !t.resolved && !t.outdated).collect();
+    // Given the threads, the agent need not look them up; without them
+    // (GitHub could not be reached just now) it is told how to.
+    let listing = if open.is_empty() {
+        format!(
+            "Read them (for example `gh pr view {n} --comments` and \
+             `gh api repos/{{owner}}/{{repo}}/pulls/{n}/comments`).",
+            n = pr.number
+        )
+    } else {
+        let blocks: Vec<String> = open
+            .iter()
+            .map(|t| {
+                let place = t.line.map_or(t.path.clone(), |line| format!("{}:{line}", t.path));
+                let said: Vec<String> = t.comments.iter().map(|c| format!("  {}: {}", c.author, c.body.trim())).collect();
+                format!("[thread {}] {place}\n{}", t.id, said.join("\n"))
+            })
+            .collect();
+        blocks.join("\n\n")
+    };
     format!(
         "There are {count} unresolved review thread(s) on this workspace's pull request #{n} ({url}).\n\n\
-         Read them (for example `gh pr view {n} --comments` and \
-         `gh api repos/{{owner}}/{{repo}}/pulls/{n}/comments`). For each one, either make the change it asks \
-         for, or draft a reply if you disagree or it needs an answer rather than a change. Commit your changes \
-         locally.\n\nDo not push and do not post anything to GitHub yet. Finish with a list of every thread: \
-         who said what, and what you changed or the reply you propose. I will review that before anything goes out.",
-        count = pr.unresolved_threads.len(),
+         {listing}\n\n\
+         For each one, either make the change it asks for, or draft a reply if you disagree or it needs an \
+         answer rather than a change. Commit your changes locally.\n\n\
+         Do not push and do not post anything to GitHub. Finish by saying what you did about each thread, \
+         then end your message with a block in exactly this form, with one entry for every thread that \
+         should get a reply (where you made the change, the reply is a sentence saying what you changed):\n\n\
+         {REPLIES_FENCE}\n[{{\"thread\": \"<thread id>\", \"reply\": \"<what to post>\"}}]\n```\n\n\
+         I will read each reply and post the ones I agree with.",
+        count = pr.unresolved_threads.len().max(open.len()),
         n = pr.number,
         url = pr.url,
     )
@@ -255,7 +281,13 @@ fn workspace_chat<R: Runtime>(app: &AppHandle<R>, workspace_id: &str) -> Option<
 
 /// Asks the workspace's agent to do something about its pull request, and
 /// records that it was asked so the same thing is not asked again unprompted.
-pub fn act<R: Runtime>(app: &AppHandle<R>, workspace_id: &str, chat_id: Option<String>, action: &str) -> Result<(), String> {
+pub fn act<R: Runtime>(
+    app: &AppHandle<R>,
+    workspace_id: &str,
+    chat_id: Option<String>,
+    action: &str,
+    threads: Option<&[Thread]>,
+) -> Result<(), String> {
     let state = app.state::<AppState>();
     let reviewing = state.store.lock().unwrap().workspace(workspace_id).is_some_and(|w| w.linked_pr.is_some());
     if reviewing {
@@ -265,7 +297,7 @@ pub fn act<R: Runtime>(app: &AppHandle<R>, workspace_id: &str, chat_id: Option<S
     let prompt = match (action, &status) {
         ("create_pr", _) => CREATE_PR_PROMPT.to_string(),
         ("fix_ci", Some(pr)) => fix_ci_prompt(pr),
-        ("address_comments", Some(pr)) => address_comments_prompt(pr),
+        ("address_comments", Some(pr)) => address_comments_prompt(pr, threads),
         ("resolve_conflicts", Some(pr)) => resolve_conflicts_prompt(pr),
         _ => return Err("This workspace has no pull request yet.".into()),
     };
@@ -296,7 +328,7 @@ pub fn act<R: Runtime>(app: &AppHandle<R>, workspace_id: &str, chat_id: Option<S
 
 /// For a workspace set to look after its own pull request: starts the agent
 /// on newly failing CI or newly arrived review comments.
-fn look_after<R: Runtime>(app: &AppHandle<R>, workspace: &Workspace, pr: &PrStatus) {
+async fn look_after<R: Runtime>(app: &AppHandle<R>, workspace: &Workspace, pr: &PrStatus) {
     // Never act unasked on a pull request that is only being reviewed.
     if !workspace.auto_pr || pr.state != "OPEN" || workspace.linked_pr.is_some() {
         return;
@@ -316,7 +348,7 @@ fn look_after<R: Runtime>(app: &AppHandle<R>, workspace: &Workspace, pr: &PrStat
 
     // Conflicts come first: CI and reviewers both judge the merged result.
     if pr.mergeable == "conflicting" && workspace.conflict_sha.as_deref() != Some(pr.head_sha.as_str()) {
-        let _ = act(app, &workspace.id, Some(chat_id), "resolve_conflicts");
+        let _ = act(app, &workspace.id, Some(chat_id), "resolve_conflicts", None);
         return;
     }
 
@@ -324,7 +356,7 @@ fn look_after<R: Runtime>(app: &AppHandle<R>, workspace: &Workspace, pr: &PrStat
     // agent cannot fix does not turn into an endless loop of pushes.
     let untried = workspace.ci_fix_sha.as_deref() != Some(pr.head_sha.as_str());
     if pr.ci == "failing" && untried && workspace.ci_fix_attempts < MAX_AUTO_FIXES {
-        if act(app, &workspace.id, Some(chat_id), "fix_ci").is_ok() {
+        if act(app, &workspace.id, Some(chat_id), "fix_ci", None).is_ok() {
             let mut store = state.store.lock().unwrap();
             if let Some(ws) = store.data.workspaces.iter_mut().find(|w| w.id == workspace.id) {
                 ws.ci_fix_attempts += 1;
@@ -334,8 +366,221 @@ fn look_after<R: Runtime>(app: &AppHandle<R>, workspace: &Workspace, pr: &PrStat
         return;
     }
     if pr.unresolved_threads.iter().any(|t| !workspace.handled_threads.contains(t)) {
-        let _ = act(app, &workspace.id, Some(chat_id), "address_comments");
+        let found = threads(app, &workspace.id).await.ok();
+        let _ = act(app, &workspace.id, Some(chat_id), "address_comments", found.as_deref());
     }
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadComment {
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub url: String,
+}
+
+/// A review thread: a conversation attached to a line of the diff.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Thread {
+    pub id: String,
+    pub path: String,
+    /// Line in the file, on `side`; absent when the thread is on a whole
+    /// file or the line no longer exists.
+    pub line: Option<i64>,
+    /// "RIGHT" for the new version of the file, "LEFT" for the old.
+    pub side: String,
+    pub resolved: bool,
+    /// The code under it has changed since it was written.
+    pub outdated: bool,
+    pub comments: Vec<ThreadComment>,
+    /// The reply the workspace's agent has proposed, if it has.
+    pub draft: Option<String>,
+}
+
+/// A comment on one line, to be posted as part of a review.
+#[derive(Deserialize, Clone)]
+pub struct LineComment {
+    pub path: String,
+    pub line: i64,
+    /// "new" or "old".
+    pub side: String,
+    pub body: String,
+}
+
+fn parse_threads(response: &Value) -> Vec<Thread> {
+    let nodes = response["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"].as_array();
+    nodes
+        .into_iter()
+        .flatten()
+        .map(|t| Thread {
+            id: t["id"].as_str().unwrap_or("").to_string(),
+            path: t["path"].as_str().unwrap_or("").to_string(),
+            line: t["line"].as_i64().or(t["originalLine"].as_i64()),
+            side: t["diffSide"].as_str().unwrap_or("RIGHT").to_string(),
+            resolved: t["isResolved"] == true,
+            outdated: t["isOutdated"] == true,
+            comments: t["comments"]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| ThreadComment {
+                    author: c["author"]["login"].as_str().unwrap_or("someone").to_string(),
+                    body: c["body"].as_str().unwrap_or("").to_string(),
+                    created_at: c["createdAt"].as_str().unwrap_or("").to_string(),
+                    url: c["url"].as_str().unwrap_or("").to_string(),
+                })
+                .collect(),
+            draft: None,
+        })
+        .collect()
+}
+
+/// The replies an agent proposed, by thread id, read from the block it was
+/// asked to end its message with. The most recent such block wins.
+fn drafted_replies(events: &[Value]) -> HashMap<String, String> {
+    for event in events.iter().rev().filter(|e| e["type"] == "assistant" && e["parent_tool_use_id"].is_null()) {
+        let Some(blocks) = event["message"]["content"].as_array() else { continue };
+        for text in blocks.iter().rev().filter_map(|b| b["text"].as_str()) {
+            let Some(start) = text.rfind(REPLIES_FENCE) else { continue };
+            let body = &text[start + REPLIES_FENCE.len()..];
+            let body = body.split("```").next().unwrap_or("");
+            let Ok(entries) = serde_json::from_str::<Vec<Value>>(body.trim()) else { continue };
+            return entries
+                .iter()
+                .filter_map(|e| Some((e["thread"].as_str()?.to_string(), e["reply"].as_str()?.to_string())))
+                .collect();
+        }
+    }
+    HashMap::new()
+}
+
+/// Where a tracked pull request lives and what is known of it.
+fn context<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(PathBuf, PrStatus), String> {
+    let target = targets(app).into_iter().find(|t| t.id == id).ok_or("That workspace is no longer open.")?;
+    let status = app.state::<AppState>().prs.statuses.lock().unwrap().get(id).cloned();
+    Ok((target.dir, status.ok_or("There is no pull request here yet.")?))
+}
+
+/// `owner` and `name` from a pull request's URL.
+fn repo_of(pr: &PrStatus) -> (String, String) {
+    let mut parts = pr.url.trim_start_matches("https://github.com/").split('/');
+    (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string())
+}
+
+/// The review threads on a tracked pull request, each with the reply the
+/// workspace's agent has drafted for it.
+pub async fn threads<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<Vec<Thread>, String> {
+    let (dir, pr) = context(app, id)?;
+    let (owner, name) = repo_of(&pr);
+    let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){\
+                 pullRequest(number:$number){reviewThreads(first:100){nodes{id isResolved isOutdated path line \
+                 originalLine diffSide comments(first:50){nodes{author{login} body createdAt url}}}}}}}";
+    let response = gh(
+        &dir,
+        &[
+            "api", "graphql",
+            "-f", &format!("query={query}"),
+            "-F", &format!("owner={owner}"),
+            "-F", &format!("name={name}"),
+            "-F", &format!("number={}", pr.number),
+        ],
+    )
+    .await?;
+    let mut found = parse_threads(&response);
+
+    // Drafts come from whichever of the workspace's chats proposed them last.
+    let drafts = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let mut drafts = HashMap::new();
+        for chat in store.data.chats.iter().rev().filter(|c| c.workspace_id.as_deref() == Some(id) || c.id == id) {
+            drafts = drafted_replies(&store.read_events(&chat.id));
+            if !drafts.is_empty() {
+                break;
+            }
+        }
+        drafts
+    };
+    for thread in found.iter_mut() {
+        thread.draft = drafts.get(&thread.id).cloned();
+    }
+    Ok(found)
+}
+
+/// Posts a reply to a review thread, and resolves the thread if asked.
+pub async fn reply<R: Runtime>(app: &AppHandle<R>, id: &str, thread_id: &str, body: &str, resolve: bool) -> Result<(), String> {
+    let (dir, _) = context(app, id)?;
+    let failed = |response: &Value| response["errors"][0]["message"].as_str().map(|e| format!("GitHub: {e}"));
+    if !body.trim().is_empty() {
+        let mutation = "mutation($thread:ID!,$body:String!){addPullRequestReviewThreadReply(input:\
+                        {pullRequestReviewThreadId:$thread,body:$body}){comment{url}}}";
+        let args = ["api", "graphql", "-f", &format!("query={mutation}"), "-f", &format!("thread={thread_id}"), "-f", &format!("body={body}")];
+        if let Some(error) = failed(&gh(&dir, &args).await?) {
+            return Err(error);
+        }
+    }
+    if resolve {
+        let mutation = "mutation($thread:ID!){resolveReviewThread(input:{threadId:$thread}){thread{isResolved}}}";
+        let args = ["api", "graphql", "-f", &format!("query={mutation}"), "-f", &format!("thread={thread_id}")];
+        if let Some(error) = failed(&gh(&dir, &args).await?) {
+            return Err(error);
+        }
+    }
+    let _ = refresh(app, id).await;
+    Ok(())
+}
+
+/// The request body for submitting a review.
+fn review_payload(pr: &PrStatus, verdict: &str, body: &str, comments: &[LineComment]) -> Result<Value, String> {
+    let event = match verdict {
+        "approve" => "APPROVE",
+        "request_changes" => "REQUEST_CHANGES",
+        "comment" => "COMMENT",
+        other => return Err(format!("unknown verdict: {other}")),
+    };
+    if event != "APPROVE" && body.trim().is_empty() && comments.is_empty() {
+        return Err("Write a comment, or comment on a line, before submitting.".into());
+    }
+    let lines: Vec<Value> = comments
+        .iter()
+        .map(|c| json!({ "path": c.path, "line": c.line, "side": if c.side == "old" { "LEFT" } else { "RIGHT" }, "body": c.body }))
+        .collect();
+    Ok(json!({ "commit_id": pr.head_sha, "event": event, "body": body, "comments": lines }))
+}
+
+/// Submits a review to GitHub.
+pub async fn submit_review<R: Runtime>(app: &AppHandle<R>, id: &str, verdict: &str, body: &str, comments: Vec<LineComment>) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let (dir, pr) = context(app, id)?;
+    let payload = review_payload(&pr, verdict, body, &comments)?;
+    let (owner, name) = repo_of(&pr);
+    let endpoint = format!("repos/{owner}/{name}/pulls/{}/reviews", pr.number);
+    let mut child = Command::new("gh")
+        .current_dir(&dir)
+        .args(["api", "--method", "POST", &endpoint, "--input", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Could not run the GitHub CLI (gh): {e}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(payload.to_string().as_bytes()).await.map_err(|e| e.to_string())?;
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .map_err(|_| "GitHub took too long to answer.".to_string())?
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        // GitHub explains refusals (a line outside the diff, say) in the body.
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        let reason = reply["errors"][0].as_str().or(reply["message"].as_str()).map(String::from);
+        return Err(format!("GitHub: {}", reason.unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).trim().to_string())));
+    }
+    let _ = refresh(app, id).await;
+    Ok(())
 }
 
 /// Something whose pull request is tracked: a workspace, or a read-only
@@ -398,7 +643,7 @@ pub async fn refresh<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(), Str
         let _ = app.emit("pr-changed", json!({ "notify": notify }));
     }
     if let (Some(pr), Some(workspace)) = (&fetched, &target.workspace) {
-        look_after(app, workspace, pr);
+        look_after(app, workspace, pr).await;
     }
     Ok(())
 }
@@ -610,11 +855,70 @@ mod tests {
         let prompt = fix_ci_prompt(&pr);
         assert!(prompt.contains("#12") && prompt.contains("tests, lint") && prompt.contains("gh pr checks 12"));
         pr.unresolved_threads = vec!["a".into(), "b".into()];
-        let prompt = address_comments_prompt(&pr);
+        let prompt = address_comments_prompt(&pr, None);
         assert!(prompt.contains("2 unresolved") && prompt.contains("Do not push"));
         assert!(prompt.contains("repos/{owner}/{repo}/pulls/12/comments"), "{prompt}");
         let prompt = resolve_conflicts_prompt(&pr);
         assert!(prompt.contains("gh pr view 12 --json baseRefName") && prompt.contains("merge rather than rebase"));
+    }
+
+    fn thread_response() -> Value {
+        json!({ "data": { "repository": { "pullRequest": { "reviewThreads": { "nodes": [
+            { "id": "T1", "isResolved": false, "isOutdated": false, "path": "src/a.rs", "line": 12, "originalLine": 10, "diffSide": "RIGHT",
+              "comments": { "nodes": [
+                { "author": { "login": "ann" }, "body": "Why not reuse the helper?", "createdAt": "2026-10-08T10:00:00Z", "url": "u1" },
+                { "author": { "login": "bob" }, "body": "Agreed.", "createdAt": "2026-10-08T11:00:00Z", "url": "u2" } ] } },
+            { "id": "T2", "isResolved": true, "isOutdated": false, "path": "src/b.rs", "line": null, "originalLine": 4, "diffSide": "LEFT",
+              "comments": { "nodes": [{ "author": null, "body": "Done", "createdAt": "", "url": "" }] } },
+        ] } } } } })
+    }
+
+    #[test]
+    fn reads_review_threads() {
+        let threads = parse_threads(&thread_response());
+        assert_eq!(threads.len(), 2);
+        assert_eq!((threads[0].id.as_str(), threads[0].path.as_str(), threads[0].line, threads[0].side.as_str()), ("T1", "src/a.rs", Some(12), "RIGHT"));
+        assert_eq!(threads[0].comments.iter().map(|c| c.author.as_str()).collect::<Vec<_>>(), vec!["ann", "bob"]);
+        assert!(threads[1].resolved);
+        assert_eq!(threads[1].line, Some(4), "falls back to the original line");
+        assert_eq!(threads[1].comments[0].author, "someone", "a deleted account has no login");
+    }
+
+    #[test]
+    fn hands_the_agent_the_threads_and_reads_back_its_replies() {
+        let threads = parse_threads(&thread_response());
+        let prompt = address_comments_prompt(&status(), Some(&threads));
+        assert!(prompt.contains("[thread T1] src/a.rs:12") && prompt.contains("ann: Why not reuse the helper?"));
+        assert!(!prompt.contains("[thread T2]"), "resolved threads are not the agent's concern");
+        assert!(prompt.contains(REPLIES_FENCE));
+
+        let said = |text: &str| json!({ "type": "assistant", "parent_tool_use_id": null, "message": { "content": [{ "type": "text", "text": text }] } });
+        let events = vec![
+            said("Earlier attempt.\n```productor-replies\n[{\"thread\": \"T1\", \"reply\": \"old\"}]\n```"),
+            said("I reused the helper.\n\n```productor-replies\n[{\"thread\": \"T1\", \"reply\": \"Switched to the shared helper.\"}, {\"thread\": \"T9\", \"reply\": \"x\"}]\n```\n"),
+            said("Anything else?"),
+        ];
+        let drafts = drafted_replies(&events);
+        assert_eq!(drafts.get("T1").map(String::as_str), Some("Switched to the shared helper."), "the latest block wins");
+        assert_eq!(drafts.len(), 2);
+        assert!(drafted_replies(&[said("no block here"), said("```productor-replies\nnot json\n```")]).is_empty());
+    }
+
+    #[test]
+    fn builds_a_review_for_github() {
+        let pr = status();
+        let comments = vec![
+            LineComment { path: "src/a.rs".into(), line: 12, side: "new".into(), body: "Rename this.".into() },
+            LineComment { path: "src/a.rs".into(), line: 3, side: "old".into(), body: "Why removed?".into() },
+        ];
+        let payload = review_payload(&pr, "request_changes", "A few things.", &comments).unwrap();
+        assert_eq!(payload["event"], "REQUEST_CHANGES");
+        assert_eq!(payload["commit_id"], "abc");
+        assert_eq!(payload["comments"][0], json!({ "path": "src/a.rs", "line": 12, "side": "RIGHT", "body": "Rename this." }));
+        assert_eq!(payload["comments"][1]["side"], "LEFT");
+        assert!(review_payload(&pr, "approve", "", &[]).is_ok(), "an approval needs no words");
+        assert!(review_payload(&pr, "comment", " ", &[]).is_err(), "an empty comment says nothing");
+        assert!(review_payload(&pr, "merge", "x", &[]).is_err());
     }
 
     /// Reads a real pull request, read-only. Needs `gh` logged in and a

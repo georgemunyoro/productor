@@ -3,6 +3,7 @@ name = "productor"
 version = "0.1.0"
 description = "Bespoke workspace manager for coding agents"
 authors = ["George Munyoro"]
+license = "MIT"
 edition = "2021"
 
 [lib]
@@ -25,6 +26,8 @@ uuid = { version = "1", features = ["v4"] }
 portable-pty = "0.9"
 base64 = "0.22"
 chrono = "0.4"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { ChatView } from "./components/ChatView";
 import { CommandPalette } from "./components/CommandPalette";
+import { ReviewDialog } from "./components/ReviewDialog";
 import { GroupView } from "./components/GroupView";
 import { InboxView } from "./components/InboxView";
 import { MyPullRequestsView } from "./components/MyPullRequestsView";
@@ -11,6 +12,7 @@ import { usePanel } from "./panelStore";
 import { handleShortcut } from "./shortcuts";
 import { useStore } from "./store";
 import { listenToTerminals } from "./terminals";
+import { watchForUpdates } from "./updates";
 
 let started = false;
 
@@ -28,6 +30,7 @@ export default function App() {
     started = true;
     void useStore.getState().init();
     void listenToTerminals();
+    watchForUpdates();
   }, []);
 
   useEffect(() => {
@@ -58,6 +61,7 @@ export default function App() {
         <RightPanel />
       </main>
       <CommandPalette />
+      <ReviewDialog />
       {error && (
         <div className="toast" role="alert">
           <span>{error}</span>

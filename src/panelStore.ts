@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { api } from "./api";
 import { parseDiff, type DiffFile } from "./diff";
 import { useStore } from "./store";
+import type { Thread } from "./types";
 
 export type PanelTab = "changes" | "files" | "terminal";
 
@@ -36,6 +37,10 @@ interface PanelStore {
   inboxTab: "reviews" | "mine";
   diffs: Record<string, DiffState>;
   comments: Record<string, ReviewComment[]>;
+  /** GitHub review threads, by the workspace whose pull request they are on. */
+  threads: Record<string, Thread[]>;
+  /** Threads answered from here, so the agent's draft is not offered again. */
+  answered: string[];
 
   toggle: () => void;
   setTab: (tab: PanelTab) => void;
@@ -45,6 +50,9 @@ interface PanelStore {
   toggleSection: (key: string) => void;
   setInboxTab: (tab: "reviews" | "mine") => void;
   loadDiff: (workspaceId: string) => Promise<void>;
+  loadThreads: (workspaceId: string) => Promise<void>;
+  markAnswered: (threadId: string) => void;
+  clearComments: (workspaceId: string) => void;
   addComment: (workspaceId: string, comment: Omit<ReviewComment, "id">) => void;
   removeComment: (workspaceId: string, id: string) => void;
   sendReview: (workspaceId: string, chatId: string) => Promise<void>;
@@ -87,6 +95,8 @@ export const usePanel = create<PanelStore>((set, get) => ({
   inboxTab: saved<"reviews" | "mine">("inbox.tab", "reviews"),
   diffs: {},
   comments: {},
+  threads: {},
+  answered: saved<string[]>("threads.answered", []),
 
   toggle: () => {
     save("panel.open", !get().open);
@@ -161,6 +171,23 @@ export const usePanel = create<PanelStore>((set, get) => ({
       }));
     }
   },
+
+  loadThreads: async (workspaceId) => {
+    try {
+      const threads = await api.prThreads(workspaceId);
+      set((s) => ({ threads: { ...s.threads, [workspaceId]: threads } }));
+    } catch {
+      // Threads are an extra on top of the diff; what was loaded last stays.
+    }
+  },
+
+  markAnswered: (threadId) => {
+    const answered = [...get().answered.filter((id) => id !== threadId), threadId].slice(-500);
+    save("threads.answered", answered);
+    set({ answered });
+  },
+
+  clearComments: (workspaceId) => set((s) => ({ comments: { ...s.comments, [workspaceId]: [] } })),
 
   addComment: (workspaceId, comment) =>
     set((s) => ({

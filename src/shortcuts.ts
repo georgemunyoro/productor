@@ -1,5 +1,5 @@
 import { usePanel } from "./panelStore";
-import { useStore } from "./store";
+import { openChats, useStore } from "./store";
 import { useUi } from "./ui";
 
 /** Moves to the chat before or after the current one in its workspace. */
@@ -7,7 +7,7 @@ function stepChat(step: number) {
   const s = useStore.getState();
   const workspaceId = s.selectedWorkspaceId;
   if (!workspaceId) return;
-  const tabs = s.chats.filter((c) => c.workspaceId === workspaceId);
+  const tabs = openChats(s.chats, workspaceId);
   const at = tabs.findIndex((c) => c.id === s.selectedChatIds[workspaceId]);
   const next = tabs[(at + step + tabs.length) % tabs.length];
   if (next) s.selectChat(next.id);
@@ -53,6 +53,9 @@ export function handleShortcut(e: KeyboardEvent): boolean {
       return true;
     case "l":
       document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
+      return true;
+    case "r":
+      ui.setReviewOpen(true);
       return true;
     case "t":
       if (store.selectedWorkspaceId) void store.createChat(store.selectedWorkspaceId);

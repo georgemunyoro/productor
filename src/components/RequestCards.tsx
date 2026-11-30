@@ -13,16 +13,40 @@ interface Question {
 /** A tool the agent may only run with the user's say-so. */
 function PermissionCard(props: { request: PermissionRequest; agent: AgentKind; onAnswer: (allow: boolean) => void }) {
   const { request, agent, onAnswer } = props;
+  const input = request.input;
+  const path = typeof input.file_path === "string" ? input.file_path : null;
+  const edit = path && (request.toolName === "Edit" || request.toolName === "Write" || request.toolName === "MultiEdit");
   const detail =
-    typeof request.input.command === "string"
-      ? request.input.command
-      : JSON.stringify(request.input, null, 2);
+    typeof input.command === "string" ? input.command : edit ? null : JSON.stringify(input, null, 2);
+  // An edit is shown as the lines it takes out and puts in.
+  const changes: { old: string; new: string }[] = !edit
+    ? []
+    : request.toolName === "Write"
+      ? [{ old: "", new: String(input.content ?? "") }]
+      : request.toolName === "MultiEdit" && Array.isArray(input.edits)
+        ? (input.edits as { old_string?: string; new_string?: string }[]).map((e) => ({ old: e.old_string ?? "", new: e.new_string ?? "" }))
+        : [{ old: String(input.old_string ?? ""), new: String(input.new_string ?? "") }];
+  const lines = (text: string, kind: "add" | "del") =>
+    text ? text.split("\n").map((line, i) => <div key={`${kind}${i}`} className={`diff-row ${kind}`}><span className="line-text">{line || " "}</span></div>) : [];
   return (
     <div className="permission">
       <div className="permission-title">
-        {AGENT_NAMES[agent]} wants to run {request.toolName}
+        {edit
+          ? `${AGENT_NAMES[agent]} wants to ${request.toolName === "Write" ? "write" : "edit"} ${path.split("/").pop()}`
+          : `${AGENT_NAMES[agent]} wants to run ${request.toolName}`}
       </div>
-      <pre>{detail}</pre>
+      {edit && <span className="permission-path">{path}</span>}
+      {detail !== null && <pre>{detail}</pre>}
+      {edit && (
+        <div className="permission-diff">
+          {changes.map((change, i) => (
+            <div key={i}>
+              {lines(change.old, "del")}
+              {lines(change.new, "add")}
+            </div>
+          ))}
+        </div>
+      )}
       <div className="permission-actions">
         <button className="button" onClick={() => onAnswer(false)}>
           Deny

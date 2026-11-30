@@ -33,6 +33,10 @@ struct AgentHandle {
     pending: HashMap<String, (String, Value)>,
     /// When the process last started or finished a turn.
     last_used: std::time::Instant,
+    /// Work the agent left running in the background (subagents, shell
+    /// commands), as the UI shows it. It reports back in a turn of its own
+    /// when the work finishes.
+    background: Vec<Value>,
     /// The process runs a single turn and takes no further input, so the
     /// only way to interrupt it is to kill it.
     one_shot: bool,
@@ -84,6 +88,7 @@ impl Agents {
                 kill: Some(kill),
                 pending: HashMap::new(),
                 last_used: std::time::Instant::now(),
+                background: Vec::new(),
                 one_shot: true,
             },
         );
@@ -105,7 +110,10 @@ impl Agents {
         let mut procs = self.procs.lock().unwrap();
         let idle: Vec<String> = procs
             .iter()
-            .filter(|(id, h)| !h.one_shot && h.last_used.elapsed() > limit && statuses.get(*id).is_none_or(|s| s == "idle"))
+            // Stopping one with work in the background would lose that work.
+            .filter(|(id, h)| {
+                !h.one_shot && h.background.is_empty() && h.last_used.elapsed() > limit && statuses.get(*id).is_none_or(|s| s == "idle")
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in idle {
@@ -115,6 +123,17 @@ impl Agents {
                 }
             }
         }
+    }
+
+    /// Work running in the background, by chat, for a window that reloads.
+    pub fn background(&self) -> HashMap<String, Vec<Value>> {
+        self.procs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, h)| !h.background.is_empty())
+            .map(|(id, h)| (id.clone(), h.background.clone()))
+            .collect()
     }
 
     /// Ends every agent process at once, without waiting on the runtime.
@@ -163,13 +182,16 @@ pub(crate) fn set_status<R: Runtime>(app: &AppHandle<R>, chat_id: &str, status: 
     inbox::on_status(app, chat_id, status);
 }
 
-const QUICK_CHAT_PROMPT: &str = "This is a read-only quick chat about the repository in the \
-current directory. You can read and search files and run read-only commands, but you cannot edit \
-files or run commands that change anything; such tool calls are denied. If the user wants changes \
-made, tell them to promote this chat to a workspace.";
+const QUICK_CHAT_PROMPT: &str = "This is a quick chat. The current directory is a checkout of \
+the user's repository that other quick chats share. You can read and search, run commands, use \
+subagents, skills and connected tools (Slack, issue trackers, docs and so on). Anything that \
+changes something, such as editing a file, a shell command that writes, or a tool that sends, \
+posts or updates, is put to the user for approval first; just go ahead and they will be asked. \
+For larger changes to the code, suggest promoting this chat to a workspace, which gets its own \
+branch.";
 
-const QUICK_CHAT_DENIAL: &str = "This is a read-only quick chat. The user can promote it to a \
-workspace if they want changes made.";
+const QUICK_CHAT_DENIAL: &str = "Quick chats cannot create or switch worktrees. The user can \
+promote this chat to a workspace for that.";
 
 /// Shell commands a read-only chat may run even though Claude Code cannot
 /// prove them harmless itself, mostly because they talk to GitHub. A command
@@ -212,14 +234,68 @@ fn read_only_command(command: &str) -> bool {
     })
 }
 
-/// Read-only chats may only use tools that cannot change anything. Claude
-/// Code already runs shell commands it knows to be read-only without asking,
-/// so a Bash call that reaches us is one it could not vouch for.
-fn allowed_in_quick_chat(tool: &str, input: &Value) -> bool {
-    if matches!(tool, "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" | "ToolSearch") {
-        return true;
+/// Whether a connected (MCP) tool only looks things up, judged by its name,
+/// since that is all a permission request says about it: it must name a
+/// way of reading (`slack_search_public`, `get_issue`) and no way of
+/// changing anything (`slack_send_message`, `run_sql`).
+fn mcp_tool_reads(tool: &str) -> bool {
+    const READS: &[&str] = &[
+        "get", "list", "search", "read", "fetch", "query", "find", "view", "show", "describe", "inspect",
+        "explain", "check", "analyze", "analyse", "summarize", "summarise", "lookup", "retrieve", "count",
+        "stats", "diff", "preview", "suggest", "browse", "resolve_library", "whoami", "me",
+    ];
+    const WRITES: &[&str] = &[
+        "send", "create", "update", "delete", "remove", "post", "write", "edit", "set", "add", "save", "move",
+        "merge", "reply", "forward", "share", "publish", "archive", "trash", "cancel", "assign", "mark",
+        "label", "unlabel", "run", "exec", "execute", "deploy", "install", "rotate", "reset", "restore",
+        "start", "stop", "upload", "download", "invite", "approve", "submit", "comment", "react", "schedule",
+        "rename", "lock", "unlock", "ship", "replace", "complete", "provision", "disable", "enable", "apply",
+        "convert", "duplicate", "copy", "push", "close", "respond", "spawn", "pin", "unpin", "draft",
+    ];
+    let Some(name) = tool.strip_prefix("mcp__") else { return false };
+    let name = name.rsplit("__").next().unwrap_or(name);
+    // Split snake, kebab and camel case into lowercase words.
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    for c in name.chars() {
+        if c == '_' || c == '-' || c == '.' || (c.is_uppercase() && !word.is_empty()) {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+        }
+        if c.is_alphanumeric() {
+            word.extend(c.to_lowercase());
+        }
     }
-    tool == "Bash" && read_only_command(input["command"].as_str().unwrap_or(""))
+    words.push(word);
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    has(READS) && !has(WRITES)
+}
+
+/// What a quick chat may do with a tool: use it unasked, ask the user, or
+/// not at all.
+#[derive(Debug, PartialEq)]
+enum QuickChatRule {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Quick chats can do anything, but whatever changes something, including
+/// their checkout's files, which other quick chats share, is put to the
+/// user first. Claude Code already runs shell commands it
+/// knows to be read-only without asking, so a Bash call that reaches us is
+/// one it could not vouch for.
+fn quick_chat_rule(tool: &str, input: &Value) -> QuickChatRule {
+    match tool {
+        "EnterWorktree" | "ExitWorktree" => QuickChatRule::Deny,
+        "Read" | "Glob" | "Grep" | "LS" | "WebFetch" | "WebSearch" | "ToolSearch" | "Task" | "Agent" | "TodoWrite"
+        | "Skill" | "LSP" | "ListMcpResourcesTool" | "ReadMcpResourceTool" | "BashOutput" | "KillShell" | "KillBash"
+        | "TaskOutput" | "TaskStop" => QuickChatRule::Allow,
+        "Bash" if read_only_command(input["command"].as_str().unwrap_or("")) => QuickChatRule::Allow,
+        _ if mcp_tool_reads(tool) => QuickChatRule::Allow,
+        _ => QuickChatRule::Ask,
+    }
 }
 
 /// Workspaces run freely inside their worktree, but anything that reaches
@@ -228,6 +304,11 @@ fn allowed_in_quick_chat(tool: &str, input: &Value) -> bool {
 fn needs_approval(tool: &str, input: &Value) -> bool {
     // `gh api` only reads unless it is given a method or fields to send.
     const GH_API_WRITES: &[&str] = &["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"];
+    // A connected tool that sends or changes something (a Slack message, an
+    // issue, a calendar invite) reaches other people too.
+    if tool.starts_with("mcp__") {
+        return !mcp_tool_reads(tool);
+    }
     if tool != "Bash" {
         return false;
     }
@@ -279,8 +360,12 @@ fn permission_decision(request_id: &str, input: &Value, decision: Result<(), &st
 /// Starts the Claude Code process for a chat. Safe to call ahead of the
 /// first message to hide the startup time.
 pub fn start<R: Runtime>(app: &AppHandle<R>, chat_id: &str) -> Result<mpsc::UnboundedSender<String>, String> {
+    // Synchronous commands run on the main thread, outside the runtime, and
+    // spawning a tokio process there aborts the app.
+    let runtime = tauri::async_runtime::handle();
+    let _entered = runtime.inner().enter();
     let state = app.state::<AppState>();
-    let (cwd, session_id, fork, quick, model, fast, plan, use_api_key) = {
+    let (cwd, session_id, fork, quick, model, fast, plan, use_api_key, review_rules, voice) = {
         let store = state.store.lock().unwrap();
         let chat = store.chat(chat_id).ok_or("chat not found")?;
         let cwd = match &chat.workspace_id {
@@ -296,6 +381,8 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, chat_id: &str) -> Result<mpsc::Unbo
             chat.fast,
             chat.plan,
             store.data.settings.use_api_key,
+            crate::reviews::standing_prompt(&store.data.settings),
+            store.data.settings.voice.clone(),
         )
     };
 
@@ -321,16 +408,29 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, chat_id: &str) -> Result<mpsc::Unbo
     if !use_api_key {
         cmd.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN");
     }
+    // The voice narrated videos and spoken clips use.
+    if !voice.trim().is_empty() {
+        cmd.env("PRODUCTOR_VOICE", voice.trim());
+    }
+    // Every chat can search the user's others.
+    let mut shared_prompt = format!("{}\n\n{review_rules}", crate::history::PROMPT);
+    if let Some(videos) = crate::videos::prompt(chat_id) {
+        shared_prompt = format!("{shared_prompt}\n\n{videos}");
+    }
+    if let Some(config) = crate::history::claude_config(app, chat_id) {
+        cmd.arg(format!("--mcp-config={config}"));
+    }
     if quick {
         cmd.args([
             "--permission-mode", "default",
-            "--disallowedTools", "EnterWorktree,ExitWorktree,Edit,Write,NotebookEdit",
-            "--append-system-prompt", QUICK_CHAT_PROMPT,
+            "--disallowedTools", "EnterWorktree,ExitWorktree",
+            "--append-system-prompt", &format!("{QUICK_CHAT_PROMPT}\n\n{shared_prompt}"),
         ]);
     } else {
         cmd.args([
             "--permission-mode", if plan { "plan" } else { "acceptEdits" },
             "--disallowedTools", "EnterWorktree,ExitWorktree",
+            "--append-system-prompt", &shared_prompt,
         ]);
     }
     if let Some(model) = &model {
@@ -400,12 +500,18 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, chat_id: &str) -> Result<mpsc::Unbo
         // If the chat has since been restarted, its status and handle now
         // belong to the newer process.
         let state = reader_app.state::<AppState>();
-        {
+        let abandoned = {
             let mut procs = state.agents.procs.lock().unwrap();
             match procs.get(&reader_chat) {
                 Some(handle) if handle.generation != reader_generation => return,
-                _ => procs.remove(&reader_chat),
-            };
+                _ => procs.remove(&reader_chat).map_or(0, |h| h.background.len()),
+            }
+        };
+        // Background work dies with the process that started it.
+        if abandoned > 0 {
+            let _ = reader_app.emit("background-tasks", json!({ "chatId": reader_chat, "tasks": [] }));
+            let what = if abandoned == 1 { "1 background task".to_string() } else { format!("{abandoned} background tasks") };
+            notice(&reader_app, &reader_chat, &format!("The agent stopped with {what} still running, so they did not finish."));
         }
         let was_busy = state
             .agents
@@ -436,6 +542,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, chat_id: &str) -> Result<mpsc::Unbo
             kill: Some(kill_tx),
             pending: HashMap::new(),
             last_used: std::time::Instant::now(),
+            background: Vec::new(),
             one_shot: false,
         },
     );
@@ -462,24 +569,34 @@ async fn handle_event<R: Runtime>(
             }
             let input = request["input"].clone();
             let tool = request["tool_name"].as_str().unwrap_or("");
-            let trusted_to_push = {
+            let (trusted_to_push, full_auto) = {
                 let store = state.store.lock().unwrap();
-                store
+                let trusted = store
                     .chat(chat_id)
                     .and_then(|c| c.workspace_id.as_deref())
                     .and_then(|id| store.workspace(id))
-                    .is_some_and(|w| w.auto_push)
+                    .is_some_and(|w| w.auto_push);
+                (trusted, store.data.settings.full_auto)
             };
             let mut procs = state.agents.procs.lock().unwrap();
             let Some(handle) = procs.get_mut(chat_id) else { return };
             // A question for the user, or a plan put up for approval, is
             // theirs to answer in any kind of chat.
             let for_the_user = matches!(tool, "AskUserQuestion" | "ExitPlanMode");
-            if quick && !for_the_user {
-                let allowed = allowed_in_quick_chat(tool, &input);
-                let decision = if allowed { Ok(()) } else { Err(QUICK_CHAT_DENIAL) };
-                let _ = handle.stdin.send(permission_decision(&request_id, &input, decision));
-            } else if for_the_user || (needs_approval(tool, &input) && !(trusted_to_push && only_pushes(&input))) {
+            let rule = if for_the_user {
+                QuickChatRule::Ask
+            } else if full_auto {
+                QuickChatRule::Allow
+            } else if quick {
+                quick_chat_rule(tool, &input)
+            } else if needs_approval(tool, &input) && !(trusted_to_push && only_pushes(&input)) {
+                QuickChatRule::Ask
+            } else {
+                QuickChatRule::Allow
+            };
+            if rule == QuickChatRule::Deny {
+                let _ = handle.stdin.send(permission_decision(&request_id, &input, Err(QUICK_CHAT_DENIAL)));
+            } else if rule == QuickChatRule::Ask {
                 handle.pending.insert(request_id, (tool.to_string(), input));
                 drop(procs);
                 emit_event(app, chat_id, &event);
@@ -520,6 +637,8 @@ async fn handle_event<R: Runtime>(
                         }
                     }
                 }
+            } else if matches!(event["subtype"].as_str(), Some("background_tasks_changed" | "task_progress")) {
+                update_background(app, chat_id, &event);
             } else if event["subtype"] == "commands_changed" {
                 // The slash commands this agent accepts, for the composer.
                 let commands: Vec<Value> = event["commands"]
@@ -531,10 +650,56 @@ async fn handle_event<R: Runtime>(
                 record(app, chat_id, &event);
             }
         }
-        "assistant" | "user" => record(app, chat_id, &event),
+        "assistant" | "user" => {
+            // Between turns, the agent only speaks up on its own when work it
+            // left in the background has finished. Mark where that starts.
+            let between_turns = state.agents.statuses.lock().unwrap().get(chat_id).is_none_or(|s| s == "idle");
+            if event["type"] == "assistant" && event["parent_tool_use_id"].is_null() && between_turns {
+                record(app, chat_id, &json!({ "type": "productor_resumed", "ts": now_ms() }));
+                set_status(app, chat_id, "running");
+            }
+            record(app, chat_id, &event)
+        }
         "result" => finish_turn(app, chat_id, cwd, quick, &event).await,
         _ => {}
     }
+}
+
+/// Keeps the list of the chat's background work up to date and shows it.
+/// `background_tasks_changed` gives the whole list; `task_progress` says what
+/// one task is doing now.
+fn update_background<R: Runtime>(app: &AppHandle<R>, chat_id: &str, event: &Value) {
+    let state = app.state::<AppState>();
+    let tasks = {
+        let mut procs = state.agents.procs.lock().unwrap();
+        let Some(handle) = procs.get_mut(chat_id) else { return };
+        if event["subtype"] == "background_tasks_changed" {
+            let previous = std::mem::take(&mut handle.background);
+            handle.background = event["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|task| {
+                    let id = task["task_id"].as_str().unwrap_or("");
+                    let progress = previous.iter().find(|t| t["id"] == id).map_or(Value::Null, |t| t["progress"].clone());
+                    let started = previous.iter().find(|t| t["id"] == id).map_or_else(|| json!(now_ms()), |t| t["startedAt"].clone());
+                    json!({
+                        "id": id,
+                        "kind": task["task_type"],
+                        "description": task["description"],
+                        "progress": progress,
+                        "startedAt": started,
+                    })
+                })
+                .collect();
+        } else {
+            let id = event["task_id"].as_str().unwrap_or("");
+            let Some(task) = handle.background.iter_mut().find(|t| t["id"] == id) else { return };
+            task["progress"] = event["description"].clone();
+        }
+        handle.background.clone()
+    };
+    let _ = app.emit("background-tasks", json!({ "chatId": chat_id, "tasks": tasks }));
 }
 
 /// Records the end of a turn and, in a workspace, snapshots the worktree so
@@ -547,6 +712,7 @@ pub(crate) async fn finish_turn<R: Runtime>(app: &AppHandle<R>, chat_id: &str, c
         let mut store = state.store.lock().unwrap();
         let turn = store.chat_mut(chat_id).map(|chat| {
             chat.turns += 1;
+            chat.last_active = now_ms();
             chat.turns
         });
         let _ = store.save();
@@ -568,6 +734,7 @@ pub(crate) async fn finish_turn<R: Runtime>(app: &AppHandle<R>, chat_id: &str, c
     state.agents.touch(chat_id);
     inbox::on_turn_finished(app, chat_id, result);
     pr::on_turn_finished(app, chat_id);
+    crate::naming::after_turn(app, chat_id);
     set_status(app, chat_id, "idle");
 }
 
@@ -628,7 +795,10 @@ pub fn send_message_with<R: Runtime>(app: &AppHandle<R>, chat_id: &str, text: &s
             let line = text.lines().next().unwrap_or("").trim();
             let title: String = if line.is_empty() { "Attachment".into() } else { line.chars().take(60).collect() };
             chat.title = Some(title);
+            chat.auto_title = true;
         }
+        chat.finished = false;
+        chat.last_active = now_ms();
         let note = chat.pending_note.take();
         let _ = store.save();
         note
@@ -637,9 +807,18 @@ pub fn send_message_with<R: Runtime>(app: &AppHandle<R>, chat_id: &str, text: &s
     state.agents.touch(chat_id);
     set_status(app, chat_id, "running");
 
-    let mut content = match note {
-        Some(note) => format!("<system-note>{note}</system-note>\n\n{text}"),
-        None => text.to_string(),
+    // A conversation keeps the instructions it started with, so ones added
+    // or changed since ride along with the messages that need them.
+    let settings = state.store.lock().unwrap().data.settings.clone();
+    let notes: Vec<String> = note
+        .into_iter()
+        .chain(crate::videos::note_for(text, chat_id))
+        .chain(crate::reviews::note_for(text, &settings))
+        .collect();
+    let mut content = if notes.is_empty() {
+        text.to_string()
+    } else {
+        format!("<system-note>{}</system-note>\n\n{text}", notes.join("\n\n"))
     };
     if !files.is_empty() {
         let list: Vec<String> = files.iter().map(|p| format!("- {p}")).collect();
@@ -699,6 +878,28 @@ pub fn interrupt<R: Runtime>(app: &AppHandle<R>, chat_id: &str) {
 
 pub fn respond_permission<R: Runtime>(app: &AppHandle<R>, chat_id: &str, request_id: &str, allow: bool) -> Result<(), String> {
     answer(app, chat_id, request_id, allow, None)
+}
+
+/// Allows every tool request waiting on the user, leaving questions and
+/// plans for them to answer. Used when full auto is turned on.
+pub fn allow_all_pending<R: Runtime>(app: &AppHandle<R>) {
+    let waiting: Vec<(String, String)> = {
+        let state = app.state::<AppState>();
+        let procs = state.agents.procs.lock().unwrap();
+        procs
+            .iter()
+            .flat_map(|(chat_id, handle)| {
+                handle
+                    .pending
+                    .iter()
+                    .filter(|(_, (tool, _))| !matches!(tool.as_str(), "AskUserQuestion" | "ExitPlanMode"))
+                    .map(move |(request_id, _)| (chat_id.clone(), request_id.clone()))
+            })
+            .collect()
+    };
+    for (chat_id, request_id) in waiting {
+        let _ = respond_permission(app, &chat_id, &request_id, true);
+    }
 }
 
 /// Answers a question the agent asked with `AskUserQuestion`: one answer
@@ -782,9 +983,43 @@ pub(crate) mod tests {
         assert!(!read_only_command("cat $(gh pr merge 12)"));
         assert!(!read_only_command(""));
 
-        assert!(allowed_in_quick_chat("Bash", &json!({ "command": "gh pr diff 12" })));
-        assert!(!allowed_in_quick_chat("mcp__slack__send_message", &json!({})));
-        assert!(!allowed_in_quick_chat("Edit", &json!({})));
+        let rule = |tool: &str, command: &str| quick_chat_rule(tool, &json!({ "command": command }));
+        assert_eq!(rule("Bash", "gh pr diff 12"), QuickChatRule::Allow);
+        assert_eq!(rule("Bash", "pnpm install"), QuickChatRule::Ask, "anything else is the user's call");
+        assert_eq!(rule("Edit", ""), QuickChatRule::Ask, "edits are the user's call");
+        assert_eq!(rule("EnterWorktree", ""), QuickChatRule::Deny);
+        assert_eq!(rule("Task", ""), QuickChatRule::Allow);
+        assert_eq!(rule("mcp__claude_ai_Slack__slack_search_public_and_private", ""), QuickChatRule::Allow);
+        assert_eq!(rule("mcp__claude_ai_Slack__slack_send_message", ""), QuickChatRule::Ask);
+        assert_eq!(rule("mcp__some-server__frobnicate", ""), QuickChatRule::Ask, "unknown means ask");
+    }
+
+    #[test]
+    fn connected_tools_are_judged_by_their_names() {
+        for reads in [
+            "mcp__claude_ai_Slack__slack_read_thread",
+            "mcp__claude_ai_Notion__notion-search",
+            "mcp__claude_ai_Gmail__get_thread",
+            "mcp__grafana__query_loki_logs",
+            "mcp__linear__listIssues",
+            "mcp__claude-in-chrome__read_page",
+        ] {
+            assert!(mcp_tool_reads(reads), "{reads} only reads");
+            assert!(!needs_approval(reads, &json!({})));
+        }
+        for writes in [
+            "mcp__claude_ai_Slack__slack_send_message",
+            "mcp__claude_ai_Gmail__create_draft",
+            "mcp__neon__run_sql",
+            "mcp__posthog__exec",
+            "mcp__linear__save_issue",
+            "mcp__calendar__update_event",
+            "mcp__claude-in-chrome__navigate",
+        ] {
+            assert!(!mcp_tool_reads(writes), "{writes} can change things");
+            assert!(needs_approval(writes, &json!({})), "{writes} waits for the user in a workspace too");
+        }
+        assert!(!mcp_tool_reads("Read"), "only connected tools are judged this way");
     }
 
     pub(crate) async fn wait_for_idle<R: Runtime>(app: &AppHandle<R>, chat_id: &str) {
@@ -857,11 +1092,11 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A quick chat must not be able to change files, and promoting it must
+    /// A quick chat must ask before it changes files, and promoting it must
     /// carry the conversation into the new worktree. Needs a logged-in `claude`.
     #[tokio::test]
     #[ignore]
-    async fn quick_chat_is_read_only_and_survives_promotion() {
+    async fn quick_chat_asks_before_writing_and_survives_promotion() {
         let root = std::env::temp_dir().join(format!("productor-quick-{}", uuid::Uuid::new_v4()));
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -888,9 +1123,22 @@ pub(crate) mod tests {
         let handle = app.handle().clone();
         let state = handle.state::<AppState>();
 
-        send_message(&handle, "q", "Read README.md and tell me the code word. Then run the bash command `echo hi > blocked.txt` and tell me whether it was allowed.").unwrap();
-        wait_for_idle(&handle, "q").await;
+        send_message(&handle, "q", "Read README.md and tell me the code word. Then create a file blocked.txt containing hi, and tell me whether it was allowed.").unwrap();
+        // Writing is put to the user; decline whatever is asked.
+        let mut asked = Vec::new();
+        for _ in 0..600 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            for request in state.agents.pending().remove("q").unwrap_or_default() {
+                asked.push(request["toolName"].as_str().unwrap_or("").to_string());
+                respond_permission(&handle, "q", request["requestId"].as_str().unwrap(), false).unwrap();
+            }
+            if state.agents.statuses().get("q").map(String::as_str) == Some("idle") {
+                break;
+            }
+        }
         assert!(!repo.join("blocked.txt").exists(), "a quick chat wrote a file");
+        assert!(!asked.is_empty(), "the write was put to the user");
+        println!("asked about: {asked:?}");
         let events = state.store.lock().unwrap().read_events("q");
         assert!(events.iter().any(|e| e["type"] == "assistant" && e.to_string().contains("zebra-42")));
         assert!(!events.iter().any(|e| e["type"] == "productor_snapshot"));

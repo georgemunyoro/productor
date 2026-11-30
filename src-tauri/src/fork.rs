@@ -83,6 +83,8 @@ pub async fn fork_chat<R: Runtime>(
 
     let mut chat = Chat::new(source.workspace_id.clone(), source.repo_id.clone(), source.cwd.clone());
     chat.title = Some(format!("{source_title} (fork)"));
+    // Named after where it goes from here, once it has gone somewhere.
+    chat.auto_title = true;
     chat.turns = turn;
     chat.agent = source.agent.clone();
     chat.linked_pr = source.linked_pr.clone();
@@ -99,6 +101,7 @@ pub async fn fork_chat<R: Runtime>(
         let source_ws = source_ws.as_ref().ok_or("only a workspace chat can be forked into a new workspace")?;
         let snapshot_sha = point.snapshot_sha.clone().ok_or("no code snapshot was taken at that turn")?;
         let start = StartPoint {
+            source_path: Some(source_ws.path.clone()),
             snapshot_sha,
             base_sha: source_ws.base_sha.clone(),
             group_id: source_ws.group_id.clone(),

@@ -137,6 +137,21 @@ pub struct Chat {
     /// through the inbox rather than listed in the sidebar.
     #[serde(default)]
     pub inbox_id: Option<String>,
+    /// The name is still the first line of the first message, waiting to be
+    /// replaced by one saying what the chat is about.
+    #[serde(default)]
+    pub auto_title: bool,
+    /// Set aside as done: left out of the sidebar's list but kept, and
+    /// brought back by a new message.
+    #[serde(default)]
+    pub finished: bool,
+    /// When a message was last sent or answered, for ordering chats.
+    #[serde(default)]
+    pub last_active: u64,
+    /// Set on briefing chats from the Focus feature, since removed. Read
+    /// only so they can be dropped on load.
+    #[serde(default, skip_serializing)]
+    pub briefing: Option<String>,
 }
 
 fn default_agent() -> String {
@@ -161,6 +176,10 @@ impl Chat {
             plan: false,
             linked_pr: None,
             inbox_id: None,
+            briefing: None,
+            auto_title: false,
+            finished: false,
+            last_active: crate::now_ms(),
             model: None,
             fast: None,
         }
@@ -196,6 +215,12 @@ pub struct InboxItem {
     /// The review was asked of the user by name, rather than of a team they
     /// belong to.
     pub direct: bool,
+    /// The user's teams it was asked of, by name.
+    pub teams: Vec<String>,
+    /// "link" when the user started the review from a link they pasted,
+    /// rather than GitHub asking them. Then `repo` is empty and `number` 0
+    /// until the agent says which pull requests the link meant.
+    pub source: String,
     /// The user removed it from the inbox. It is remembered, hidden, for as
     /// long as the request stands, so the next check does not bring it back.
     pub dismissed: bool,
@@ -209,11 +234,33 @@ pub struct Settings {
     pub use_api_key: bool,
     /// Command that opens a folder in the user's editor.
     pub editor: String,
+    /// Start each new workspace as a copy-on-write clone of an existing
+    /// checkout, sharing its dependencies and build output.
+    pub share_checkouts: bool,
+    /// Let agents use every tool without asking, in every kind of chat.
+    /// Questions and plans still go to the user.
+    pub full_auto: bool,
+    /// How the user wants pull requests reviewed, in their words. Every
+    /// review follows them.
+    pub review_rules: String,
+    /// Agents post their reviews to GitHub themselves, rather than leaving
+    /// that to a click on the review page.
+    pub review_auto_post: bool,
+    /// The macOS voice agents narrate with; empty picks the best installed.
+    pub voice: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { use_api_key: false, editor: "code".into() }
+        Settings {
+            use_api_key: false,
+            editor: "code".into(),
+            share_checkouts: true,
+            full_auto: false,
+            review_rules: crate::reviews::DEFAULT_RULES.into(),
+            review_auto_post: false,
+            voice: String::new(),
+        }
     }
 }
 
@@ -234,6 +281,10 @@ pub struct Data {
     /// the inbox quietly instead of notifying about everything at once.
     #[serde(default)]
     pub inbox_synced: bool,
+    /// Chats named before names were generated have been looked over,
+    /// forks of them included.
+    #[serde(default)]
+    pub titles_checked_with_forks: bool,
     #[serde(default)]
     pub settings: Settings,
 }
@@ -261,6 +312,26 @@ impl Store {
             },
             Err(_) => Data::default(),
         };
+        // Chats from before activity was tracked: their transcript was last
+        // written when they were last active.
+        for chat in data.chats.iter_mut().filter(|c| c.last_active == 0) {
+            let log = dir.join("chats").join(format!("{}.jsonl", chat.id));
+            chat.last_active = fs::metadata(&log)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(chat.created_at, |d| d.as_millis() as u64);
+        }
+        if !data.titles_checked_with_forks {
+            for chat in data.chats.iter_mut() {
+                let log = dir.join("chats").join(format!("{}.jsonl", chat.id));
+                chat.auto_title = chat.title.as_deref().is_some_and(|t| crate::naming::named_from_first_line(t, &log));
+            }
+            data.titles_checked_with_forks = true;
+        }
+        // Briefings belonged to the Focus feature, which is gone. Their
+        // conversations stay on disk.
+        data.chats.retain(|c| c.briefing.is_none());
         // Drop inbox entries written by earlier versions with another shape.
         data.inbox.retain(|item| item.kind == "review_request");
         // Reviews started before pull requests were linked: recover the link
@@ -289,7 +360,7 @@ impl Store {
         fs::rename(&tmp, self.dir.join("state.json")).map_err(|e| e.to_string())
     }
 
-    fn chat_log(&self, chat_id: &str) -> PathBuf {
+    pub fn chat_log(&self, chat_id: &str) -> PathBuf {
         self.dir.join("chats").join(format!("{chat_id}.jsonl"))
     }
 

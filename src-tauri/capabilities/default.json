@@ -8,6 +8,9 @@
     "core:window:allow-start-dragging",
     "dialog:allow-open",
     "dialog:allow-confirm",
-    "notification:default"
+    "dialog:allow-ask",
+    "notification:default",
+    "updater:default",
+    "process:allow-restart"
   ]
 }

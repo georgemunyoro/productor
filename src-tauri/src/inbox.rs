@@ -61,6 +61,8 @@ fn item_from(pr: &Value) -> Option<InboxItem> {
         updated_at: pr["updated_at"].as_str().unwrap_or("").to_string(),
         read: false,
         direct: pr["direct"] == true,
+        source: String::new(),
+        teams: pr["teams"].as_array().map(|t| t.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default(),
         dismissed: false,
     })
 }
@@ -82,6 +84,7 @@ fn reconcile(inbox: &mut Vec<InboxItem>, requested: &[Value]) -> Vec<InboxItem> 
             Some(existing) => {
                 existing.title = fresh.title;
                 existing.direct = fresh.direct;
+                existing.teams = fresh.teams;
                 existing.updated_at = fresh.updated_at;
             }
             None => {
@@ -112,6 +115,33 @@ async fn search_all(qualifier: &str) -> Result<Vec<Value>, String> {
     Ok(all)
 }
 
+/// The organisation a search result's repository belongs to, lowercased.
+fn owner_of(pr: &Value) -> Option<String> {
+    let repo = pr["repository_url"].as_str()?.split("/repos/").nth(1)?;
+    Some(repo.split('/').next()?.to_lowercase())
+}
+
+/// The teams the user is on, as (organisation, slug, name). Seeing them
+/// needs the `read:org` scope; without it there are none and requests are
+/// only told apart as the user's or a team's.
+async fn my_teams() -> Vec<(String, String, String)> {
+    let Ok(found) = gh("user/teams?per_page=100").await else {
+        return Vec::new();
+    };
+    found
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            Some((
+                t["organization"]["login"].as_str()?.to_string(),
+                t["slug"].as_str()?.to_string(),
+                t["name"].as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
 /// Checks GitHub once and updates the inbox.
 pub async fn sync<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     // `review-requested` covers requests made of the user by name and of any
@@ -121,6 +151,28 @@ pub async fn sync<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let by_name: Vec<Value> = search_all("user-review-requested:@me").await?.iter().map(|pr| pr["html_url"].clone()).collect();
     for pr in requested.iter_mut() {
         pr["direct"] = json!(by_name.contains(&pr["html_url"]));
+    }
+    // Which of the user's teams each request was asked of, so the inbox can
+    // be narrowed to one. Only teams in organisations with a request waiting
+    // are searched.
+    let owners: Vec<String> = requested.iter().filter_map(|pr| owner_of(pr)).collect();
+    for (org, slug, name) in my_teams().await {
+        if !owners.contains(&org.to_lowercase()) {
+            continue;
+        }
+        // Missing a team's label is better than missing the whole inbox.
+        let asked: Vec<Value> = search_all(&format!("team-review-requested:{org}/{slug}"))
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|pr| pr["html_url"].clone())
+            .collect();
+        for pr in requested.iter_mut().filter(|pr| asked.contains(&pr["html_url"])) {
+            match pr["teams"].as_array_mut() {
+                Some(teams) => teams.push(json!(name)),
+                None => pr["teams"] = json!([name]),
+            }
+        }
     }
 
     let state = app.state::<AppState>();
@@ -174,24 +226,39 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
     });
 }
 
-fn review_prompt(item: &InboxItem) -> String {
-    format!(
-        "My review has been requested on pull request #{number} in {repo}: {title}\n{url}\n\n\
-         Review it for me. You are in a read-only checkout of the repository on its default branch, \
-         not on the pull request's branch.\n\
-         - Read the description and the changes with `gh pr view {number} --repo {repo}` and \
-         `gh pr diff {number} --repo {repo}`.\n\
-         - Read the surrounding code here to judge the changes in context. To see a file as the pull \
-         request has it, run `git fetch origin pull/{number}/head` and then `git show FETCH_HEAD:<path>`.\n\
-         - Do not post anything to GitHub.\n\n\
-         Report back with: what the change does in a sentence or two; any bugs or risks, each with its \
-         file and line; questions worth asking the author; and whether you would approve it, request \
-         changes, or want another look at something first.",
-        number = item.number,
-        repo = item.repo,
-        title = item.title,
-        url = item.url,
-    )
+/// A line or two to show for a finished review: its verdict and what the
+/// change does when it was written as a review block, else the text itself.
+fn summarise(reply: &str) -> String {
+    let reviews = crate::reviews::blocks(reply);
+    let Some(first) = reviews.first() else {
+        // A block cut off part way leaves the prose before it.
+        return reply.split(crate::reviews::FENCE).next().unwrap_or("").trim().to_string();
+    };
+    let verdict = |review: &Value| {
+        let posted = review["posted"] == true;
+        match (review["post"]["verdict"].as_str().or(review["verdict"].as_str()), posted) {
+            (Some("approve"), true) => "Approved",
+            (Some("approve"), false) => "Would approve",
+            (Some("pending"), true) => "Draft review left",
+            (Some("request_changes"), true) => "Requested changes",
+            (Some("request_changes" | "pending"), false) => "Would request changes",
+            (_, true) => "Commented",
+            (_, false) => "Would comment",
+        }
+    };
+    let findings = |review: &Value| match review["findings"].as_array().map_or(0, Vec::len) {
+        0 => String::new(),
+        1 => " 1 finding.".to_string(),
+        n => format!(" {n} findings."),
+    };
+    if reviews.len() == 1 {
+        return format!("{}. {}{}", verdict(first), first["change"].as_str().unwrap_or("").trim(), findings(first));
+    }
+    let each: Vec<String> = reviews
+        .iter()
+        .map(|r| format!("#{}: {}.{}", r["number"], verdict(r).to_lowercase(), findings(r)))
+        .collect();
+    format!("Reviewed {} pull requests. {}", reviews.len(), each.join(" "))
 }
 
 /// Starts an agent reviewing the pull request behind an inbox item, in a
@@ -238,7 +305,9 @@ pub async fn start_review<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Resu
     };
     let _ = app.emit("inbox-changed", json!({ "notify": [] }));
 
-    if let Err(e) = agent::send_message(app, &chat.id, &review_prompt(&updated)) {
+    let settings = state.store.lock().unwrap().data.settings.clone();
+    let subject = crate::reviews::Subject::Pr { repo: &updated.repo, number: updated.number, title: &updated.title, url: &updated.url };
+    if let Err(e) = agent::send_message(app, &chat.id, &crate::reviews::prompt(&subject, &settings)) {
         finish(app, &chat.id, "failed", Some(e.clone()));
         return Err(e);
     }
@@ -246,7 +315,7 @@ pub async fn start_review<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Resu
 }
 
 /// Text of the last thing the agent said in a chat.
-fn last_reply(events: &[Value]) -> String {
+pub(crate) fn last_reply(events: &[Value]) -> String {
     events
         .iter()
         .rev()
@@ -263,7 +332,9 @@ fn finish<R: Runtime>(app: &AppHandle<R>, chat_id: &str, status: &str, summary: 
     let state = app.state::<AppState>();
     let item = {
         let mut store = state.store.lock().unwrap();
-        let summary = summary.unwrap_or_else(|| last_reply(&store.read_events(chat_id)));
+        let reply = last_reply(&store.read_events(chat_id));
+        let summary = summary.unwrap_or_else(|| summarise(&reply));
+        let reviews = crate::reviews::blocks(&reply);
         let Some(item) = store
             .data
             .inbox
@@ -274,12 +345,33 @@ fn finish<R: Runtime>(app: &AppHandle<R>, chat_id: &str, status: &str, summary: 
         };
         item.status = status.to_string();
         item.summary = summary.chars().take(600).collect();
+        if item.source == "link" && item.number == 0 {
+            name_link_review(item, &reviews);
+        }
         item.read = false;
         let item = item.clone();
         let _ = store.save();
         item
     };
     let _ = app.emit("inbox-changed", json!({ "notify": [item] }));
+}
+
+/// A review started from a link names the pull requests it found there.
+fn name_link_review(item: &mut InboxItem, reviews: &[Value]) {
+    match reviews {
+        [] => {}
+        [one] => {
+            item.repo = one["repo"].as_str().unwrap_or("").to_lowercase();
+            item.number = one["number"].as_i64().unwrap_or(0);
+            if let Some(title) = one["title"].as_str().filter(|t| !t.is_empty()) {
+                item.title = title.to_string();
+            }
+        }
+        many => {
+            let numbers: Vec<String> = many.iter().map(|r| format!("#{}", r["number"])).collect();
+            item.title = format!("Reviews of {}", numbers.join(", "));
+        }
+    }
 }
 
 /// Called when any chat finishes a turn; completes the inbox item if the
@@ -325,6 +417,30 @@ pub fn on_status<R: Runtime>(app: &AppHandle<R>, chat_id: &str, status: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_review_is_summarised_from_its_block() {
+        let reply = "Here is my review.\n\n```productor-review\n{\"change\": \"Stops the login loop.\", \"code\": \"```py\\nx\\n```\", \
+                     \"findings\": [{}, {}], \"verdict\": \"request_changes\"}\n```";
+        assert_eq!(summarise(reply), "Would request changes. Stops the login loop. 2 findings.");
+        assert_eq!(summarise("Plain prose."), "Plain prose.");
+        assert_eq!(summarise("Cut off.\n```productor-review\n{\"change\": \"Sto"), "Cut off.");
+    }
+
+    #[test]
+    fn a_review_from_a_link_names_what_it_found() {
+        let block = |number: i64, verdict: &str, posted: bool| {
+            format!("```productor-review\n{}\n```", json!({ "repo": "PostHog/posthog", "number": number, "title": format!("PR {number}"), "post": { "verdict": verdict }, "posted": posted, "findings": [] }))
+        };
+        let reply = format!("Two of them.\n\n{}\n\n{}", block(7, "approve", true), block(8, "pending", false));
+        assert_eq!(summarise(&reply), "Reviewed 2 pull requests. #7: approved. #8: would request changes.");
+
+        let mut item = InboxItem { source: "link".into(), title: "Pull requests from a Slack thread".into(), ..InboxItem::default() };
+        name_link_review(&mut item, &crate::reviews::blocks(&reply));
+        assert_eq!((item.number, item.title.as_str()), (0, "Reviews of #7, #8"));
+        name_link_review(&mut item, &crate::reviews::blocks(&block(7, "approve", false)));
+        assert_eq!((item.repo.as_str(), item.number, item.title.as_str()), ("posthog/posthog", 7, "PR 7"));
+    }
     use crate::agent::{tests::wait_for_idle, Agents};
     use crate::store::{Repo, Store};
 
@@ -358,9 +474,11 @@ mod tests {
         inbox[0].read = true;
         let mut by_name = request("o/r", 7, "Fix login properly");
         by_name["direct"] = json!(true);
+        by_name["teams"] = json!(["hogql"]);
         let again = [by_name, request("o/other", 7, "Same number")];
         assert!(reconcile(&mut inbox, &again).is_empty());
         assert!(inbox[0].direct, "a team request can become a personal one");
+        assert_eq!(inbox[0].teams, ["hogql"]);
         assert_eq!(inbox[0].title, "Fix login properly");
         assert!(inbox[0].read, "an item the user has seen stays seen");
 

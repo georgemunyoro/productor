@@ -214,13 +214,16 @@ async fn exec<R: Runtime>(
     options: &[String],
     prompt: &str,
 ) -> Result<Value, String> {
+    // Codex cannot ask, so with full auto on a quick chat runs unconfined too.
+    let full_auto = app.state::<AppState>().store.lock().unwrap().data.settings.full_auto;
     let mut cmd = Command::new("codex");
     cmd.current_dir(cwd).arg("exec");
     if let Some(id) = &thread_id {
         cmd.args(["resume", id]);
     }
     cmd.args(["--json", "--skip-git-repo-check"])
-        .args(permission_args(quick))
+        .args(permission_args(quick && !full_auto))
+        .args(crate::history::codex_config(app, chat_id))
         .args(options)
         .arg("-")
         .stdin(Stdio::piped())
