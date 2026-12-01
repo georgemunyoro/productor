@@ -288,6 +288,7 @@ pub async fn start_review<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Resu
     let repo_id = repo_id.ok_or(format!("Add {} to Productor to have an agent review it here.", item.repo))?;
 
     let mut chat = make_quick_chat(app, &repo_id).await?;
+    crate::reviews::assign_reviewer(&mut chat, &state.store.lock().unwrap().data.settings);
     chat.title = Some(format!("Review #{} {}", item.number, item.title).chars().take(80).collect());
     chat.inbox_id = Some(item.id.clone());
     chat.linked_pr = Some(LinkedPr { repo: item.repo.clone(), number: item.number });
@@ -308,8 +309,18 @@ pub async fn start_review<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Resu
 
     let settings = state.store.lock().unwrap().data.settings.clone();
     // Which of its files are the user's, so a review asked of them for a
-    // small part of a bigger change can keep to that part.
-    let context = crate::ownership::for_pr(&updated.repo, updated.number).await.map(|o| o.review_note()).unwrap_or_default();
+    // small part of a bigger change can keep to that part; and what has
+    // already been said on it, so the review builds on that.
+    let (ownership, discussion) = tokio::join!(
+        crate::ownership::for_pr(&updated.repo, updated.number),
+        crate::discussion::for_pr(&updated.repo, updated.number),
+    );
+    let context = [ownership.map(|o| o.review_note()), discussion.map(|d| d.review_note())]
+        .into_iter()
+        .flatten()
+        .filter(|note| !note.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     let subject = crate::reviews::Subject::Pr { repo: &updated.repo, number: updated.number, title: &updated.title, url: &updated.url, context: &context };
     if let Err(e) = agent::send_message(app, &chat.id, &crate::reviews::prompt(&subject, &settings)) {
         finish(app, &chat.id, "failed", Some(e.clone()));
