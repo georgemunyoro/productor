@@ -1,8 +1,9 @@
 //! Tracks the agent process behind each chat. Claude Code chats keep one
 //! long-lived process speaking its stream-json protocol over stdin/stdout;
-//! Codex chats (see `codex.rs`) run one process per turn.
+//! Codex chats (see `codex.rs`) run one process per turn; Antigravity chats
+//! (see `antigravity.rs`) keep one long-lived `agy acp` process each.
 
-use crate::{codex, git, inbox, now_ms, pr, AppState};
+use crate::{antigravity, codex, git, inbox, now_ms, pr, AppState};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,30 +23,34 @@ pub fn fast_refused() -> Option<String> {
     FAST_REFUSED.lock().unwrap().clone()
 }
 
-struct AgentHandle {
+pub(crate) struct AgentHandle {
     /// Process id, for stopping it when the app exits.
-    pid: Option<u32>,
+    pub(crate) pid: Option<u32>,
     /// Distinguishes this process from an earlier one for the same chat.
-    generation: String,
-    stdin: mpsc::UnboundedSender<String>,
-    kill: Option<oneshot::Sender<()>>,
+    pub(crate) generation: String,
+    /// Lines for Claude Code's stdin or, for an Antigravity chat, commands
+    /// for the task that speaks ACP to it (see `antigravity::Op`).
+    pub(crate) stdin: mpsc::UnboundedSender<String>,
+    pub(crate) kill: Option<oneshot::Sender<()>>,
     /// Requests waiting on the user, by request id: the tool and its input.
-    pending: HashMap<String, (String, Value)>,
+    pub(crate) pending: HashMap<String, (String, Value)>,
     /// When the process last started or finished a turn.
-    last_used: std::time::Instant,
+    pub(crate) last_used: std::time::Instant,
     /// Work the agent left running in the background (subagents, shell
     /// commands), as the UI shows it. It reports back in a turn of its own
     /// when the work finishes.
-    background: Vec<Value>,
+    pub(crate) background: Vec<Value>,
     /// The process runs a single turn and takes no further input, so the
     /// only way to interrupt it is to kill it.
-    one_shot: bool,
+    pub(crate) one_shot: bool,
+    /// The chat runs on Antigravity, whose process speaks ACP.
+    pub(crate) acp: bool,
 }
 
 #[derive(Default)]
 pub struct Agents {
-    procs: Mutex<HashMap<String, AgentHandle>>,
-    statuses: Mutex<HashMap<String, String>>,
+    pub(crate) procs: Mutex<HashMap<String, AgentHandle>>,
+    pub(crate) statuses: Mutex<HashMap<String, String>>,
 }
 
 impl Agents {
@@ -90,6 +95,7 @@ impl Agents {
                 last_used: std::time::Instant::now(),
                 background: Vec::new(),
                 one_shot: true,
+                acp: false,
             },
         );
         (generation, killed)
@@ -146,7 +152,7 @@ impl Agents {
         }
     }
 
-    fn touch(&self, chat_id: &str) {
+    pub(crate) fn touch(&self, chat_id: &str) {
         if let Some(handle) = self.procs.lock().unwrap().get_mut(chat_id) {
             handle.last_used = std::time::Instant::now();
         }
@@ -182,7 +188,7 @@ pub(crate) fn set_status<R: Runtime>(app: &AppHandle<R>, chat_id: &str, status: 
     inbox::on_status(app, chat_id, status);
 }
 
-const QUICK_CHAT_PROMPT: &str = "This is a quick chat. The current directory is a checkout of \
+pub(crate) const QUICK_CHAT_PROMPT: &str = "This is a quick chat. The current directory is a checkout of \
 the user's repository that other quick chats share. You can read and search, run commands, use \
 subagents, skills and connected tools (Slack, issue trackers, docs and so on). Anything that \
 changes something, such as editing a file, a shell command that writes, or a tool that sends, \
@@ -204,8 +210,16 @@ fn read_only_command(command: &str) -> bool {
         &["gh", "run", "list"], &["gh", "repo", "view"], &["gh", "search"], &["gh", "api"],
         &["git", "fetch"], &["git", "log"], &["git", "diff"], &["git", "show"], &["git", "status"],
         &["git", "blame"], &["git", "rev-parse"], &["git", "merge-base"],
+        // Claude Code passes these by itself; Antigravity asks about every
+        // command, so its quick chats need them listed.
+        &["git", "grep"], &["git", "ls-files"], &["git", "ls-tree"], &["git", "cat-file"], &["git", "remote", "get-url"],
+        &["git", "remote", "-v"], &["git", "branch", "--show-current"], &["git", "hash-object"],
         &["head"], &["tail"], &["grep"], &["rg"], &["wc"], &["sort"], &["uniq"], &["cat"], &["jq"], &["cut"], &["ls"],
+        &["cd"], &["pwd"], &["echo"], &["file"], &["stat"], &["tree"], &["du"], &["which"], &["basename"], &["dirname"],
+        &["realpath"], &["find"], &["true"],
     ];
+    // `find` can delete or run other programs.
+    const FIND_WRITES: &[&str] = &["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"];
     // `gh api` reads by default but writes when given a method or fields.
     const GH_API_WRITES: &[&str] = &["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"];
 
@@ -214,12 +228,15 @@ fn read_only_command(command: &str) -> bool {
     for harmless in ["2>&1", "2>/dev/null", "2> /dev/null"] {
         command = command.replace(harmless, " ");
     }
-    if [">", "`", "$(", "<("].iter().any(|s| command.contains(s)) {
+    // Inside single quotes nothing is special to the shell; inside double
+    // quotes, substitution still is.
+    let (outside, in_double) = unquoted(&command);
+    if [">", "<("].iter().any(|s| outside.contains(s)) || ["`", "$("].iter().any(|s| outside.contains(s) || in_double.contains(s)) {
         return false;
     }
-    let mut segments = command
-        .split(|c| matches!(c, ';' | '&' | '|' | '\n'))
-        .map(str::trim)
+    let mut segments = split_unquoted(&command, &[';', '&', '|', '\n'])
+        .into_iter()
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .peekable();
     if segments.peek().is_none() {
@@ -227,7 +244,11 @@ fn read_only_command(command: &str) -> bool {
     }
     segments.all(|segment| {
         let words: Vec<&str> = segment.split_whitespace().collect();
+        let words: Vec<&str> = words.iter().map(|w| w.trim_matches(|c| c == '"' || c == '\'')).collect();
         if words.starts_with(&["gh", "api"]) && words.iter().any(|w| GH_API_WRITES.contains(w)) {
+            return false;
+        }
+        if words.first() == Some(&"find") && words.iter().any(|w| FIND_WRITES.contains(w)) {
             return false;
         }
         ALLOWED.iter().any(|prefix| words.starts_with(prefix))
@@ -275,7 +296,7 @@ fn mcp_tool_reads(tool: &str) -> bool {
 /// What a quick chat may do with a tool: use it unasked, ask the user, or
 /// not at all.
 #[derive(Debug, PartialEq)]
-enum QuickChatRule {
+pub(crate) enum QuickChatRule {
     Allow,
     Ask,
     Deny,
@@ -286,7 +307,7 @@ enum QuickChatRule {
 /// user first. Claude Code already runs shell commands it
 /// knows to be read-only without asking, so a Bash call that reaches us is
 /// one it could not vouch for.
-fn quick_chat_rule(tool: &str, input: &Value) -> QuickChatRule {
+pub(crate) fn quick_chat_rule(tool: &str, input: &Value) -> QuickChatRule {
     match tool {
         "EnterWorktree" | "ExitWorktree" => QuickChatRule::Deny,
         "Read" | "Glob" | "Grep" | "LS" | "WebFetch" | "WebSearch" | "ToolSearch" | "Task" | "Agent" | "TodoWrite"
@@ -298,10 +319,45 @@ fn quick_chat_rule(tool: &str, input: &Value) -> QuickChatRule {
     }
 }
 
+/// A command's text outside any quotes, and its text inside double quotes.
+fn unquoted(command: &str) -> (String, String) {
+    let (mut outside, mut double) = (String::new(), String::new());
+    let mut quote: Option<char> = None;
+    for c in command.chars() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), _) if c == q => quote = None,
+            (None, _) => outside.push(c),
+            (Some('"'), _) => double.push(c),
+            _ => {}
+        }
+    }
+    (outside, double)
+}
+
+/// Splits a command at any of `at` that is not inside quotes.
+fn split_unquoted(command: &str, at: &[char]) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut quote: Option<char> = None;
+    for c in command.chars() {
+        match quote {
+            None if c == '\'' || c == '"' => quote = Some(c),
+            Some(q) if c == q => quote = None,
+            None if at.contains(&c) => {
+                parts.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        parts.last_mut().unwrap().push(c);
+    }
+    parts
+}
+
 /// Workspaces run freely inside their worktree, but anything that reaches
 /// other people (pushing, opening or merging a pull request, commenting on
 /// GitHub) waits for the user.
-fn needs_approval(tool: &str, input: &Value) -> bool {
+pub(crate) fn needs_approval(tool: &str, input: &Value) -> bool {
     // `gh api` only reads unless it is given a method or fields to send.
     const GH_API_WRITES: &[&str] = &["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"];
     // A connected tool that sends or changes something (a Slack message, an
@@ -329,7 +385,7 @@ fn needs_approval(tool: &str, input: &Value) -> bool {
 /// Whether everything in a command that would need approval is an ordinary
 /// push: no forcing, other than the lease form a rebase needs. A workspace
 /// trusted to push may run these unasked.
-fn only_pushes(input: &Value) -> bool {
+pub(crate) fn only_pushes(input: &Value) -> bool {
     let command = input["command"].as_str().unwrap_or("");
     command
         .split(|c| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')'))
@@ -544,6 +600,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, chat_id: &str) -> Result<mpsc::Unbo
             last_used: std::time::Instant::now(),
             background: Vec::new(),
             one_shot: false,
+            acp: false,
         },
     );
     Ok(tx)
@@ -742,7 +799,7 @@ pub fn send_message<R: Runtime>(app: &AppHandle<R>, chat_id: &str, text: &str) -
     send_message_with(app, chat_id, text, &[])
 }
 
-fn image_type(path: &str) -> Option<&'static str> {
+pub(crate) fn image_type(path: &str) -> Option<&'static str> {
     match Path::new(path).extension()?.to_str()?.to_lowercase().as_str() {
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
@@ -758,6 +815,7 @@ pub fn send_message_with<R: Runtime>(app: &AppHandle<R>, chat_id: &str, text: &s
     let state = app.state::<AppState>();
     let agent = state.store.lock().unwrap().chat(chat_id).ok_or("chat not found")?.agent.clone();
     let codex = agent == "codex";
+    let acp = agent == "antigravity";
     if codex && is_busy(app, chat_id) {
         return Err("Codex is still working on the previous message.".into());
     }
@@ -768,6 +826,14 @@ pub fn send_message_with<R: Runtime>(app: &AppHandle<R>, chat_id: &str, text: &s
     if !codex {
         for path in &images {
             let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            if acp {
+                image_blocks.push(json!({
+                    "type": "image",
+                    "mimeType": image_type(path),
+                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                }));
+                continue;
+            }
             image_blocks.push(json!({
                 "type": "image",
                 "source": {
@@ -784,6 +850,7 @@ pub fn send_message_with<R: Runtime>(app: &AppHandle<R>, chat_id: &str, text: &s
         let existing = state.agents.procs.lock().unwrap().get(chat_id).map(|h| h.stdin.clone());
         Some(match existing {
             Some(stdin) => stdin,
+            None if acp => antigravity::start(app, chat_id)?,
             None => start(app, chat_id)?,
         })
     };
@@ -825,6 +892,11 @@ pub fn send_message_with<R: Runtime>(app: &AppHandle<R>, chat_id: &str, text: &s
         content = format!("{content}\n\nAttached files (read them as needed):\n{}", list.join("\n"));
     }
     match stdin {
+        Some(stdin) if acp => {
+            let mut blocks = vec![json!({ "type": "text", "text": content })];
+            blocks.extend(image_blocks);
+            stdin.send(antigravity::Op::Prompt(blocks).encode()).map_err(|_| "agent is not running".to_string())
+        }
         Some(stdin) => {
             let body = if image_blocks.is_empty() {
                 json!(content)
@@ -861,6 +933,11 @@ pub fn interrupt<R: Runtime>(app: &AppHandle<R>, chat_id: &str) {
             if let Some(kill) = handle.kill.take() {
                 let _ = kill.send(());
             }
+            return;
+        }
+        if handle.acp {
+            handle.pending.clear();
+            let _ = handle.stdin.send(antigravity::Op::Cancel.encode());
             return;
         }
         // Anything waiting on approval is moot once the turn is interrupted.
@@ -917,7 +994,12 @@ fn answer<R: Runtime>(app: &AppHandle<R>, chat_id: &str, request_id: &str, allow
         if let Some(answers) = answers {
             input["answers"] = answers;
         }
-        let _ = handle.stdin.send(permission_response(request_id, &input, allow));
+        let line = if handle.acp {
+            antigravity::Op::Permission { request_id: request_id.to_string(), allow }.encode()
+        } else {
+            permission_response(request_id, &input, allow)
+        };
+        let _ = handle.stdin.send(line);
         (tool, !handle.pending.is_empty())
     };
     // Approving a plan ends plan mode for the chat, not just for this run.
@@ -974,6 +1056,16 @@ pub(crate) mod tests {
         assert!(read_only_command("git fetch origin && git log --oneline -5 origin/main"));
         assert!(read_only_command("gh api repos/o/r/pulls/12/comments"));
         assert!(read_only_command("git fetch origin pull/12/head 2>&1 | tail -3"));
+        assert!(read_only_command("cd posthog && git grep -n \"FieldAliasType\" posthog/hogql/"));
+        assert!(read_only_command("find posthog/hogql -name \"*.py\" | head"));
+        assert!(!read_only_command("find . -name \"*.pyc\" -delete"));
+        assert!(!read_only_command("find . -exec rm {} +"));
+        assert!(!read_only_command("echo hi > out.txt"));
+        assert!(!read_only_command("git branch -D main"));
+        assert!(read_only_command("rg \"metrics_time_bucket_bounds|add_metrics\" posthog/ products/"), "a pipe inside quotes is not a pipe");
+        assert!(read_only_command("grep -rn 'a > b' src"), "nor is a redirect inside single quotes");
+        assert!(!read_only_command("rg \"$(rm -rf ~)\" ."), "substitution in double quotes still runs");
+        assert!(!read_only_command("cat 'x' | sh"));
         assert!(read_only_command("gh pr view 12 2>/dev/null"));
         assert!(!read_only_command("gh pr view 12 2>&1 > out.txt"));
         assert!(!read_only_command("gh api repos/o/r/issues/1/comments -f body=hi"));

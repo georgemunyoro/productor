@@ -72,6 +72,8 @@ export const api = {
   setChatOptions: (chatId: string, model: string | null, fast: boolean | null) =>
     invoke<void>("set_chat_options", { chatId, model, fast }),
   agentDefaults: () => invoke<AgentDefaults>("agent_defaults"),
+  /** The models the user's Antigravity account offers. */
+  antigravityModels: () => invoke<{ id: string; label: string }[]>("antigravity_models"),
   markInboxRead: (itemId: string | null) => invoke<void>("mark_inbox_read", { itemId }),
   deleteInboxItem: (itemId: string) => invoke<void>("delete_inbox_item", { itemId }),
   startReview: (itemId: string) => invoke<string>("start_review", { itemId }),

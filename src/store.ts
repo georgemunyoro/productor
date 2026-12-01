@@ -6,6 +6,7 @@ import {
 } from "@tauri-apps/plugin-notification";
 import { create } from "zustand";
 import { api, type Member } from "./api";
+import { AGENT_NAMES } from "./types";
 import { useTerminals } from "./terminals";
 import { useUi } from "./ui";
 import type {
@@ -127,7 +128,8 @@ const PREFERRED_AGENT = "agent.preferred";
 /** The agent new chats start with: whichever the user picked last. */
 function preferredAgent(): AgentKind {
   try {
-    return localStorage.getItem(PREFERRED_AGENT) === "codex" ? "codex" : "claude";
+    const saved = localStorage.getItem(PREFERRED_AGENT);
+    return saved === "codex" || saved === "antigravity" ? saved : "claude";
   } catch {
     return "claude";
   }
@@ -309,7 +311,7 @@ export const useStore = create<AppStore>((set, get) => {
     if (watching(chatId) || chat?.inboxId) return;
     if (status === "idle" && previous !== "idle") {
       ui.markUnread(chatId);
-      void raise(`${chat?.agent === "codex" ? "Codex" : "Claude"} finished`, chatName(chatId));
+      void raise(`${AGENT_NAMES[chat?.agent ?? "claude"]} finished`, chatName(chatId));
     } else if (status === "awaiting_permission" && previous !== "awaiting_permission") {
       ui.markUnread(chatId);
       void raise("Waiting for you", chatName(chatId));
@@ -347,7 +349,7 @@ export const useStore = create<AppStore>((set, get) => {
     inbox: [],
     prs: {},
     agentDefaults: { claudeModel: null, codexModel: null, codexFast: false },
-    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "" },
+    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "", reviewAgent: "", reviewModel: "" },
     problems: {},
     claudeFastRefused: null,
     selectedView: null,

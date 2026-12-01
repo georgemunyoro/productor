@@ -5,7 +5,7 @@ import { usePanel } from "../panelStore";
 import { finishedChats, groupStatus, openChats, useStore, workspaceStatus } from "../store";
 import { tagStyle } from "../tags";
 import { useUi } from "../ui";
-import type { Chat, InboxItem, Workspace } from "../types";
+import { AGENT_NAMES, type Chat, type InboxItem, type Workspace } from "../types";
 import { InlineRename } from "./InlineRename";
 import { PrMark } from "./PrStatusMarks";
 import { SidebarToggle } from "./SidebarToggle";
@@ -345,7 +345,7 @@ function ChatRow({ chat, now }: { chat: Chat; now: number }) {
           <span className="chat-row-title">
             {unread && !selected && <span className="unread-dot" aria-label="New activity" />}
             {title}
-            {chat.agent === "codex" && <span className="chat-row-agent"> · Codex</span>}
+            {chat.agent !== "claude" && <span className="chat-row-agent"> · {AGENT_NAMES[chat.agent]}</span>}
           </span>
           <span className="chat-row-time">{shortAgo(chat.lastActive ?? chat.createdAt, now)}</span>
         </button>

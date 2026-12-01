@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { api } from "../api";
 import { useStore } from "../store";
-import type { AgentKind, Chat } from "../types";
+import { AGENT_NAMES, type AgentKind, type Chat } from "../types";
 
 /** Model names each agent's CLI accepts as shorthand; others can be typed. */
 const MODELS: Record<AgentKind, { id: string; label: string }[]> = {
@@ -11,7 +12,35 @@ const MODELS: Record<AgentKind, { id: string; label: string }[]> = {
     { id: "haiku", label: "Haiku" },
   ],
   codex: [],
+  // Read from the user's account; see `useAntigravityModels`.
+  antigravity: [],
 };
+
+/** Antigravity's models depend on the user's plan, so they are asked for once. */
+let antigravityModels: Promise<{ id: string; label: string }[]> | null = null;
+
+/** The models offered for an agent: Claude's shorthands, or Antigravity's from the account. */
+export function useModels(agent: AgentKind) {
+  const antigravity = useAntigravityModels(agent === "antigravity");
+  return agent === "antigravity" ? antigravity : MODELS[agent];
+}
+
+function useAntigravityModels(wanted: boolean) {
+  const [models, setModels] = useState<{ id: string; label: string }[]>([]);
+  useEffect(() => {
+    if (!wanted) return;
+    antigravityModels ??= api.antigravityModels().catch(() => {
+      antigravityModels = null;
+      return [];
+    });
+    let live = true;
+    void antigravityModels.then((list) => live && setModels(list));
+    return () => {
+      live = false;
+    };
+  }, [wanted]);
+  return models;
+}
 
 const CUSTOM = "__custom__";
 
@@ -29,8 +58,10 @@ export function ModelPicker(props: { chat: Chat; busy: boolean; onPickAgent?: (a
   const [typing, setTyping] = useState(false);
   const [custom, setCustom] = useState("");
 
-  const known = MODELS[chat.agent];
-  const defaultModel = chat.agent === "claude" ? defaults.claudeModel : defaults.codexModel;
+  const antigravity = useAntigravityModels(chat.agent === "antigravity");
+  const known = chat.agent === "antigravity" ? antigravity : MODELS[chat.agent];
+  const defaultModel =
+    chat.agent === "claude" ? defaults.claudeModel : chat.agent === "codex" ? defaults.codexModel : null;
   // With nothing chosen, the agent's own configuration decides the speed.
   const fast = chat.fast ?? (chat.agent === "codex" ? defaults.codexFast : false);
   const isCustom = chat.model !== null && !known.some((m) => m.id === chat.model);
@@ -53,9 +84,10 @@ export function ModelPicker(props: { chat: Chat; busy: boolean; onPickAgent?: (a
         >
           <option value="claude">Claude</option>
           <option value="codex">Codex</option>
+          <option value="antigravity">Antigravity</option>
         </select>
       ) : (
-        <span className="agent-label">{chat.agent === "claude" ? "Claude" : "Codex"}</span>
+        <span className="agent-label">{AGENT_NAMES[chat.agent]}</span>
       )}
       {typing ? (
         <input
@@ -96,6 +128,7 @@ export function ModelPicker(props: { chat: Chat; busy: boolean; onPickAgent?: (a
           <option value={CUSTOM}>Other…</option>
         </select>
       )}
+      {chat.agent !== "antigravity" && (
       <label
         className="fast-toggle"
         title={
@@ -114,6 +147,7 @@ export function ModelPicker(props: { chat: Chat; busy: boolean; onPickAgent?: (a
         />
         Fast
       </label>
+      )}
     </span>
   );
 }

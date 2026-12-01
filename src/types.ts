@@ -36,9 +36,9 @@ export interface Group {
   name: string;
 }
 
-export type AgentKind = "claude" | "codex";
+export type AgentKind = "claude" | "codex" | "antigravity";
 
-export const AGENT_NAMES: Record<AgentKind, string> = { claude: "Claude", codex: "Codex" };
+export const AGENT_NAMES: Record<AgentKind, string> = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
 
 export interface Chat {
   id: string;
@@ -188,6 +188,10 @@ export interface Settings {
   voice: string;
   /** How the user wants review requests prioritised; empty means the default. */
   triageRules: string;
+  /** The agent reviews run on; empty means Claude. */
+  reviewAgent: "" | AgentKind;
+  /** The model reviews use; empty leaves it to the agent. */
+  reviewModel: string;
 }
 
 export interface ThreadComment {

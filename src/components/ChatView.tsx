@@ -104,7 +104,8 @@ export function ChatView() {
   const root = workspace?.path ?? quickChat?.cwd ?? "";
   // Codex can only fork a whole thread, so only its latest turn is a valid
   // fork point, and only once it has finished.
-  const canFork = (turn: number) => agent === "claude" || (turn === chat?.turns && !busy);
+  // Antigravity cannot branch a conversation at all.
+  const canFork = (turn: number) => agent === "claude" || (agent === "codex" && turn === chat?.turns && !busy);
 
   // Editing a message means going back to before it: a fork from the turn
   // that ended just before, or a fresh chat if it was the first message.
@@ -154,7 +155,7 @@ export function ChatView() {
               ) : (
                 <span className="chat-current-title" title="Double-click to rename" onDoubleClick={() => setRenamingId(chat.id)}>
                   {chat.title ?? "New chat"}
-                  {chat.agent === "codex" && <span className="chat-row-agent"> · Codex</span>}
+                  {chat.agent !== "claude" && <span className="chat-row-agent"> · {AGENT_NAMES[chat.agent]}</span>}
                 </span>
               )}
               {chat.finished ? (

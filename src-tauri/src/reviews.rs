@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::process::Command;
 
-use crate::store::{InboxItem, Settings};
+use crate::store::{Chat, InboxItem, Settings};
 use crate::{agent, inbox, now_ms, AppState};
 
 /// What the user's review rules say until they write their own: what they
@@ -36,6 +36,17 @@ pub fn standing_prompt(settings: &Settings) -> String {
         "When the user asks you to review a pull request, follow their review rules, then {posting}:\n{}",
         rules(settings)
     )
+}
+
+/// Puts a new review chat on the agent and model the user reviews with.
+pub fn assign_reviewer(chat: &mut Chat, settings: &Settings) {
+    if matches!(settings.review_agent.as_str(), "codex" | "antigravity") {
+        chat.agent = settings.review_agent.clone();
+    }
+    let model = settings.review_model.trim();
+    if !model.is_empty() {
+        chat.model = Some(model.to_string());
+    }
 }
 
 fn rules(settings: &Settings) -> &str {
@@ -355,6 +366,7 @@ async fn review_link<R: Runtime>(app: &AppHandle<R>, link: &str, repo_id: Option
         None => app.state::<AppState>().store.lock().unwrap().data.repos.first().map(|r| r.id.clone()).ok_or("Add a repository first.")?,
     };
     let mut chat = crate::make_quick_chat(app, &repo_id).await?;
+    assign_reviewer(&mut chat, &app.state::<AppState>().store.lock().unwrap().data.settings);
     let host = link.trim_start_matches("https://").split('/').next().unwrap_or("");
     let place = if host.ends_with("slack.com") { "a Slack thread" } else { host };
     chat.title = Some(format!("Review from {place}"));
@@ -414,6 +426,22 @@ mod tests {
         assert_eq!(payload("sha", "approve", "", &[]).unwrap()["event"], "APPROVE");
         assert!(payload("sha", "request_changes", " ", &[]).is_err());
         assert!(payload("sha", "shrug", "", &[]).is_err());
+    }
+
+    #[test]
+    fn reviews_run_on_the_chosen_agent_and_model() {
+        let mut settings = Settings::default();
+        let mut chat = Chat::new(None, Some("r".into()), Some("/x".into()));
+        assign_reviewer(&mut chat, &settings);
+        assert_eq!((chat.agent.as_str(), chat.model.as_deref()), ("claude", None), "Claude, on its own default, unless told otherwise");
+        settings.review_agent = "antigravity".into();
+        settings.review_model = " gemini-4-neon-high ".into();
+        assign_reviewer(&mut chat, &settings);
+        assert_eq!((chat.agent.as_str(), chat.model.as_deref()), ("antigravity", Some("gemini-4-neon-high")));
+        settings.review_agent = "nonsense".into();
+        let mut other = Chat::new(None, Some("r".into()), Some("/x".into()));
+        assign_reviewer(&mut other, &settings);
+        assert_eq!(other.agent, "claude");
     }
 
     #[test]

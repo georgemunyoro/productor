@@ -1,6 +1,6 @@
 # Productor
 
-A macOS app for running coding agents (Claude Code and Codex) in parallel,
+A macOS app for running coding agents (Claude Code, Codex and Antigravity) in parallel,
 each in its own git worktree. Built with Tauri and React.
 
 ## What it does
@@ -24,7 +24,8 @@ each in its own git worktree. Built with Tauri and React.
 
 - macOS, with `git`
 - [Claude Code](https://claude.com/claude-code) logged in (`claude`), and
-  optionally Codex (`codex`)
+  optionally Codex (`codex`) and Google's
+  [Antigravity CLI](https://antigravity.google) (`agy`, signed in once by running it)
 - The [GitHub CLI](https://cli.github.com) logged in (`gh auth login`), for
   the inbox and pull requests
 
@@ -64,7 +65,7 @@ cp -R src-tauri/target/release/bundle/macos/Productor.app /Applications/
 - `src/`: the interface. `store.ts` holds app state, `ui.ts` and
   `panelStore.ts` hold view state, `components/` the screens.
 - `src-tauri/src/`: the backend. `agent.rs` runs Claude Code, `codex.rs`
-  runs Codex, `pr.rs` and `inbox.rs` talk to GitHub through `gh`, `fork.rs`
+  runs Codex, `antigravity.rs` runs Antigravity over ACP, `pr.rs` and `inbox.rs` talk to GitHub through `gh`, `fork.rs`
   forks chats, `store.rs` persists state.
 - App data: `~/Library/Application Support/dev.munyoro.productor/`.
 - Worktrees: `~/productor/workspaces/<repository>/<name>`.

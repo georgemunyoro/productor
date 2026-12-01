@@ -2,10 +2,11 @@ import { getVersion } from "@tauri-apps/api/app";
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
-import type { HealthCheck, Repo, StorageEntry } from "../types";
+import { AGENT_NAMES, type AgentKind, type HealthCheck, type Repo, type StorageEntry } from "../types";
 import { useUi, type Theme } from "../ui";
 import { checkForUpdates } from "../updates";
 import { McpSettings } from "./McpSettings";
+import { useModels } from "./ModelPicker";
 import { SidebarToggle } from "./SidebarToggle";
 
 const SHORTCUTS: [string, string][] = [
@@ -373,6 +374,53 @@ export function SettingsView() {
   );
 }
 
+/** Which agent and model reviews run on. */
+function ReviewAgent() {
+  const settings = useStore((s) => s.settings);
+  const setSettings = useStore((s) => s.setSettings);
+  const agent: AgentKind = settings.reviewAgent || "claude";
+  const models = useModels(agent);
+  const known = models.some((m) => m.id === settings.reviewModel);
+  return (
+    <>
+      <label htmlFor="review-agent">Review with</label>
+      <span className="review-agent">
+        <select
+          id="review-agent"
+          value={agent}
+          onChange={(e) =>
+            // Model names belong to one agent, so a change of agent starts from its default.
+            setSettings({ ...settings, reviewAgent: e.target.value as AgentKind, reviewModel: "" })
+          }
+        >
+          {(Object.keys(AGENT_NAMES) as AgentKind[]).map((kind) => (
+            <option key={kind} value={kind}>
+              {AGENT_NAMES[kind]}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Review model"
+          value={settings.reviewModel}
+          onChange={(e) => setSettings({ ...settings, reviewModel: e.target.value })}
+        >
+          <option value="">Default model</option>
+          {models.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label}
+            </option>
+          ))}
+          {settings.reviewModel && !known && <option value={settings.reviewModel}>{settings.reviewModel}</option>}
+        </select>
+      </span>
+      <span className="hint">
+        New reviews, from the inbox and from Review (⌘R), start on this agent and model. A review you ask for in an
+        ordinary chat uses that chat&apos;s agent.
+      </span>
+    </>
+  );
+}
+
 /** What triage follows until the user writes their own; kept in step with triage.rs. */
 const TRIAGE_DEFAULT = `Review now: asked of me by name and small enough to get through quickly, re-requests after I already reviewed, or anything someone is blocked on (a fix for something broken, a hotfix, a release, a pull request others are stacked on).
 Review today: ordinary features and fixes asked of me or my team that are ready for review.
@@ -415,6 +463,7 @@ function ReviewRules() {
         Off, the review page shows exactly what would be posted, and one click posts it. On, the agent approves or
         comments by itself as your rules say.
       </span>
+      <ReviewAgent />
       <label htmlFor="triage-rules">How to triage your review requests</label>
       <textarea
         id="triage-rules"

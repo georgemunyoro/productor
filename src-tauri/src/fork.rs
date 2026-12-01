@@ -69,6 +69,9 @@ pub async fn fork_chat<R: Runtime>(
         .or_else(|| source.fork.as_ref().map(|f| f.session_id.clone()))
         .ok_or("this chat has no conversation to fork yet")?;
     let source_title = source.title.clone().unwrap_or_else(|| "chat".into());
+    if source.agent == "antigravity" {
+        return Err("Antigravity chats cannot be forked yet: its protocol has no way to branch a conversation.".into());
+    }
     let is_codex = source.agent == "codex";
     if is_codex {
         // Codex can only fork a whole thread, so the fork has to be taken

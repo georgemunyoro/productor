@@ -257,7 +257,12 @@ let mcpServers: { name: string; config: Record<string, unknown> }[] = [
   { name: "sentry", config: { type: "http", url: "https://mcp.sentry.dev/mcp" } },
 ];
 
+let settings: Record<string, unknown> = { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "", reviewAgent: "", reviewModel: "" };
+
 const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
+  set_settings: (args) => {
+    settings = { ...(args.settings as Record<string, unknown>) };
+  },
   get_state: () => ({
     repos, workspaces, chats, statuses, prs, inbox: [...inbox],
     background: {
@@ -267,7 +272,7 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
       ],
     },
     groups: [{ id: "g1", name: "Login fixes" }],
-    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "" },
+    settings,
     problems: {},
     claudeFastRefused: null,
   }),
@@ -320,6 +325,11 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
   list_files: () => FILES,
   list_chat_files: () => FILES,
   read_file: ({ path }) => `# ${path}\n\ndef example():\n    return "mock file contents"\n`,
+  antigravity_models: () => [
+    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+    { id: "gemini-3.8-flash-medium", label: "Gemini 3.8 Flash (Medium)" },
+    { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
+  ],
   agent_defaults: () => ({ claudeModel: "opus", codexModel: "gpt-5", codexFast: true }),
   search_chats: ({ query }) => [{ chatId: "c1", who: "agent", snippet: `…the loop is fixed, with one test matching “${query}”…` }],
   send_message: ({ chatId, text }) => void reply(chatId as string, text as string),

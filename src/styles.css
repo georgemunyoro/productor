@@ -3783,3 +3783,8 @@ input.tab {
   align-items: center;
   gap: 8px;
 }
+
+.review-agent {
+  display: grid;
+  gap: 8px;
+}

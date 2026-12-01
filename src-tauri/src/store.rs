@@ -276,6 +276,11 @@ pub struct Settings {
     /// How the user wants their review requests prioritised, in their words.
     /// Empty means the default.
     pub triage_rules: String,
+    /// Which agent reviews pull requests: "claude", "codex" or
+    /// "antigravity". Empty means Claude.
+    pub review_agent: String,
+    /// The model reviews use; empty leaves it to the agent.
+    pub review_model: String,
 }
 
 impl Default for Settings {
@@ -289,6 +294,8 @@ impl Default for Settings {
             review_auto_post: false,
             voice: String::new(),
             triage_rules: String::new(),
+            review_agent: String::new(),
+            review_model: String::new(),
         }
     }
 }

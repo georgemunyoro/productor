@@ -1,5 +1,7 @@
 mod agent;
+mod antigravity;
 mod codex;
+mod discussion;
 mod files;
 mod fork;
 mod git;
@@ -560,7 +562,7 @@ fn set_group(
 /// starts, since the agents cannot read each other's sessions.
 #[tauri::command]
 fn set_chat_agent(app: AppHandle, state: State<AppState>, chat_id: String, agent: String) -> Result<(), String> {
-    if agent != "claude" && agent != "codex" {
+    if !matches!(agent.as_str(), "claude" | "codex" | "antigravity") {
         return Err(format!("unknown agent: {agent}"));
     }
     state.agents.stop(&chat_id);
@@ -901,8 +903,26 @@ async fn health() -> Vec<Value> {
         check("Git", "git", &["--version"], "Install the Xcode command line tools: xcode-select --install").await,
         check("Claude Code", "claude", &["--version"], "Install Claude Code and run `claude` once to log in.").await,
         check("Codex", "codex", &["login", "status"], "Only needed for Codex chats: install Codex and run `codex login`.").await,
+        check(
+            "Antigravity",
+            &antigravity_binary(),
+            &["--version"],
+            "Only needed for Antigravity chats: install it from antigravity.google and run `agy` once to sign in.",
+        )
+        .await,
         check("GitHub CLI", "gh", &["auth", "status"], "Needed for the inbox and pull requests: install gh and run `gh auth login`.").await,
     ]
+}
+
+fn antigravity_binary() -> String {
+    let installed = format!("{}/.local/bin/agy", std::env::var("HOME").unwrap_or_default());
+    if Path::new(&installed).exists() { installed } else { "agy".into() }
+}
+
+/// The models the user's Antigravity account offers, for the model picker.
+#[tauri::command]
+async fn antigravity_models() -> Result<Vec<Value>, String> {
+    Ok(antigravity::models().await?.into_iter().map(|(id, name)| json!({ "id": id, "label": name })).collect())
 }
 
 /// The MCP servers in Claude Code's own configuration that the user can
@@ -1620,6 +1640,7 @@ pub fn run() {
             push_workspace,
             discard_file,
             agent_defaults,
+            antigravity_models,
             mark_inbox_read,
             delete_inbox_item,
             start_review,
