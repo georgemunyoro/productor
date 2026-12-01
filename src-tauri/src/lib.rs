@@ -11,6 +11,7 @@ mod videos;
 pub(crate) mod history;
 mod inbox;
 mod mcp;
+mod mine;
 mod ownership;
 mod pr;
 mod store;
@@ -751,10 +752,17 @@ fn triage_inbox(app: AppHandle, again: Option<bool>) -> Result<usize, String> {
     triage::start(&app, again.unwrap_or(false))
 }
 
+/// Asks a chat to do something about one of the user's pull requests:
+/// fix CI, address comments, resolve conflicts, or anything else ("ask").
+#[tauri::command]
+async fn my_pr_action(app: AppHandle, chat_id: String, repo: String, number: i64, action: String, text: Option<String>) -> Result<(), String> {
+    mine::act(&app, &chat_id, &repo, number, &action, text).await
+}
+
 /// The user's own open pull requests on GitHub.
 #[tauri::command]
-async fn my_pull_requests() -> Result<Vec<Value>, String> {
-    inbox::my_pull_requests().await
+async fn my_pull_requests(app: AppHandle) -> Result<Vec<Value>, String> {
+    mine::list(&app).await
 }
 
 /// Opens one of the user's pull requests as a workspace: a worktree on the
@@ -1656,6 +1664,7 @@ pub fn run() {
             reply_to_thread,
             submit_review,
             my_pull_requests,
+            my_pr_action,
             open_pr_workspace,
             set_auto_push,
             health,

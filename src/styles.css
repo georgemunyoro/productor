@@ -3788,3 +3788,73 @@ input.tab {
   display: grid;
   gap: 8px;
 }
+
+/* Keyboard triage in the inbox. */
+.inbox-item.current {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.inbox-keys {
+  order: 99;
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.inbox-keys kbd {
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  background: var(--bg-hover);
+}
+
+/* My pull requests: the chats that worked on each one. */
+.pr-chats {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 17px;
+}
+
+.pr-chat-pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.pr-chat-pick select {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 8px;
+  font-size: var(--text-sm);
+}
+
+.pr-ask {
+  display: flex;
+  gap: 8px;
+  padding-left: 17px;
+}
+
+.pr-ask input {
+  flex: 1;
+  min-width: 0;
+}
+
+.link-button {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.link-button:hover {
+  text-decoration: underline;
+}

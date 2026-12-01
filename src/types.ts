@@ -247,7 +247,36 @@ export interface MyPullRequest {
   url: string;
   draft: boolean;
   updatedAt: string;
+  branch: string;
+  state: {
+    ci: "passing" | "failing" | "pending" | "none";
+    approvedBy: string[];
+    changesRequestedBy: string[];
+    /** People and teams asked to review who have not yet. */
+    waitingOn: string[];
+    unresolvedThreads: number;
+    conflicting: boolean;
+    ready: boolean;
+  };
+  /** Chats that worked on it, the best placed to pick it up first. */
+  related: RelatedChat[];
 }
+
+export interface RelatedChat {
+  chatId: string;
+  workspaceId: string | null;
+  workspaceName: string | null;
+  title: string;
+  /** Why it is listed, e.g. "Opened this PR". */
+  reason: string;
+  /** Its worktree has the pull request's branch checked out now. */
+  onBranch: boolean;
+  /** A workspace chat, so it can change and push code. */
+  canAct: boolean;
+  lastActive: number;
+}
+
+export type MyPrAction = "fix_ci" | "address_comments" | "resolve_conflicts" | "ask";
 
 export interface HealthCheck {
   name: string;

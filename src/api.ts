@@ -111,6 +111,8 @@ export const api = {
   setAutoPr: (workspaceId: string, enabled: boolean) =>
     invoke<void>("set_auto_pr", { workspaceId, enabled }),
   mergeGroup: (groupId: string) => invoke<string[]>("merge_group", { groupId }),
+  myPrAction: (chatId: string, repo: string, number: number, action: string, text?: string) =>
+    invoke<void>("my_pr_action", { chatId, repo, number, action, text: text ?? null }),
   myPullRequests: () => invoke<MyPullRequest[]>("my_pull_requests"),
   openPrWorkspace: (repo: string, number: number) =>
     invoke<{ workspace: Workspace; chat: Chat | null }>("open_pr_workspace", { repo, number }),

@@ -184,7 +184,7 @@ pub async fn fetch_status(worktree: &Path, linked: Option<&LinkedPr>) -> Result<
     Ok(Some(parse_status(&pr, &threads)))
 }
 
-fn fix_ci_prompt(pr: &PrStatus) -> String {
+pub(crate) fn fix_ci_prompt(pr: &PrStatus) -> String {
     let checks = if pr.failing_checks.is_empty() { "(see GitHub)".to_string() } else { pr.failing_checks.join(", ") };
     format!(
         "CI is failing on this workspace's pull request #{n} ({url}).\nFailing checks: {checks}\n\n\
@@ -199,7 +199,7 @@ fn fix_ci_prompt(pr: &PrStatus) -> String {
 /// Marks the block in an agent's message that holds its drafted replies.
 const REPLIES_FENCE: &str = "```productor-replies";
 
-fn address_comments_prompt(pr: &PrStatus, threads: Option<&[Thread]>) -> String {
+pub(crate) fn address_comments_prompt(pr: &PrStatus, threads: Option<&[Thread]>) -> String {
     let open: Vec<&Thread> = threads.unwrap_or_default().iter().filter(|t| !t.resolved && !t.outdated).collect();
     // Given the threads, the agent need not look them up; without them
     // (GitHub could not be reached just now) it is told how to.
@@ -236,7 +236,7 @@ fn address_comments_prompt(pr: &PrStatus, threads: Option<&[Thread]>) -> String 
     )
 }
 
-fn resolve_conflicts_prompt(pr: &PrStatus) -> String {
+pub(crate) fn resolve_conflicts_prompt(pr: &PrStatus) -> String {
     format!(
         "This workspace's pull request #{n} ({url}) has merge conflicts with its base branch.\n\n\
          Find the base branch with `gh pr view {n} --json baseRefName`, fetch it, and merge it into this \
@@ -467,6 +467,26 @@ fn context<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(PathBuf, PrStatu
 fn repo_of(pr: &PrStatus) -> (String, String) {
     let mut parts = pr.url.trim_start_matches("https://github.com/").split('/');
     (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string())
+}
+
+/// The review threads on any pull request, read from `dir`.
+pub(crate) async fn threads_of(dir: &Path, repo: &str, number: i64) -> Result<Vec<Thread>, String> {
+    let (owner, name) = repo.split_once('/').ok_or("not a repository")?;
+    let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){\
+                 pullRequest(number:$number){reviewThreads(first:100){nodes{id isResolved isOutdated path line \
+                 originalLine diffSide comments(first:50){nodes{author{login} body createdAt url}}}}}}}";
+    let response = gh(
+        dir,
+        &[
+            "api", "graphql",
+            "-f", &format!("query={query}"),
+            "-F", &format!("owner={owner}"),
+            "-F", &format!("name={name}"),
+            "-F", &format!("number={number}"),
+        ],
+    )
+    .await?;
+    Ok(parse_threads(&response))
 }
 
 /// The review threads on a tracked pull request, each with the reply the

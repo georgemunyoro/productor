@@ -191,25 +191,6 @@ pub async fn sync<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     Ok(())
 }
 
-/// The user's own open pull requests, across GitHub, newest activity first.
-pub async fn my_pull_requests() -> Result<Vec<Value>, String> {
-    let found = search_all("author:@me").await?;
-    Ok(found
-        .iter()
-        .filter_map(|pr| {
-            let repo = pr["repository_url"].as_str()?.split("/repos/").nth(1)?.to_lowercase();
-            Some(json!({
-                "repo": repo,
-                "number": pr["number"],
-                "title": pr["title"],
-                "url": pr["html_url"],
-                "draft": pr["draft"],
-                "updatedAt": pr["updated_at"],
-            }))
-        })
-        .collect())
-}
-
 /// Checks GitHub for review requests for as long as the app runs.
 pub fn start<R: Runtime>(app: AppHandle<R>) {
     tauri::async_runtime::spawn(async move {

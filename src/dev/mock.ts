@@ -296,6 +296,15 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
     emit("agent-event", { chatId, event });
   },
   start_link_review: () => ["q2"],
+  delete_inbox_item: ({ itemId }) => {
+    const at = inbox.findIndex((i) => i.id === itemId);
+    if (at >= 0) inbox[at] = { ...inbox[at], dismissed: true, read: true };
+  },
+  mark_inbox_read: ({ itemId }) => {
+    inbox.forEach((i, at) => {
+      if (!itemId || i.id === itemId) inbox[at] = { ...i, read: true };
+    });
+  },
   start_review: ({ itemId }) => {
     const target = inbox.find((i) => i.id === itemId)!;
     const created = chat("q" + Date.now() + itemId, { repoId: "r1", cwd: "/Users/dev/code/atlas", title: `Review #${target.number}`, turns: 1, inboxId: target.id });
@@ -338,11 +347,23 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
     setTimeout(() => emit("term-output", { id, data: btoa("~/productor/workspaces/havana (george/havana) $ pnpm test auth\r\n\r\n ✓ 12 passed\r\n\r\n$ ".replace(/✓/g, "ok")) }), 150);
     return id;
   },
-  my_pull_requests: () => [
-    { repo: "northwind/atlas", number: 113394, title: "fix(auth): stop the login redirect loop", url: "https://github.com/northwind/atlas/pull/113394", draft: false, updatedAt: new Date(now - 1800_000).toISOString() },
-    { repo: "northwind/atlas", number: 112578, title: "feat(query): share cached plans behind a flag", url: "https://github.com/northwind/atlas/pull/112578", draft: true, updatedAt: new Date(now - 86_400_000).toISOString() },
-    { repo: "someone/elsewhere", number: 12, title: "docs: fix a typo in the readme", url: "https://github.com/someone/elsewhere/pull/12", draft: false, updatedAt: new Date(now - 4 * 86_400_000).toISOString() },
-  ],
+  my_pull_requests: () => {
+    const related = (chatId: string, workspaceId: string | null, workspaceName: string | null, title: string, reason: string, onBranch: boolean) =>
+      ({ chatId, workspaceId, workspaceName, title, reason, onBranch, canAct: workspaceId !== null, lastActive: now });
+    const state = (extra: object) => ({ ci: "passing", approvedBy: [], changesRequestedBy: [], waitingOn: [], unresolvedThreads: 0, conflicting: false, ready: false, ...extra });
+    return [
+      { repo: "northwind/atlas", number: 113394, title: "fix(auth): stop the login redirect loop", url: "https://github.com/northwind/atlas/pull/113394", draft: false, updatedAt: new Date(now - 1800_000).toISOString(), branch: "george/login-loop",
+        state: state({ ci: "failing", changesRequestedBy: ["mira"], unresolvedThreads: 2 }),
+        related: [related("c1", "w1", "havana", "Fix the login redirect loop", "Opened this PR", true), related("c2", "w1", "havana", "Add tests for the redirect", "Mentions it 3 times", true), related("q1", null, null, "Where is the rate limiter", "Mentions it once", false)] },
+      { repo: "northwind/atlas", number: 113171, title: "perf(reports): cache ranked breakdowns", url: "https://github.com/northwind/atlas/pull/113171", draft: false, updatedAt: new Date(now - 7200_000).toISOString(), branch: "george/cache-breakdowns",
+        state: state({ approvedBy: ["tomas"], ready: true }),
+        related: [related("c3", "w2", "lisbon", "Cache ranked breakdowns", "Created or pushed its branch", false)] },
+      { repo: "northwind/atlas", number: 112578, title: "feat(query): share cached plans behind a flag", url: "https://github.com/northwind/atlas/pull/112578", draft: false, updatedAt: new Date(now - 86_400_000).toISOString(), branch: "feat/shared-plans",
+        state: state({ waitingOn: ["hogql", "ravi"] }),
+        related: [] },
+    ];
+  },
+  my_pr_action: () => null,
   health: () => [
     { name: "Git", ok: true, detail: "git version 2.50.1", fix: "" },
     { name: "Claude Code", ok: true, detail: "2.1.294 (Claude Code)", fix: "" },
