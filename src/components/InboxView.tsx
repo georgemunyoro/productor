@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
 import { useUi } from "../ui";
-import type { InboxItem, PrStatus, TriagePriority } from "../types";
+import { AGENT_NAMES, type InboxItem, type PrStatus, type TriagePriority } from "../types";
 import { InboxTabs } from "./InboxTabs";
 import { prChips } from "./PrStatusMarks";
 import { SidebarToggle } from "./SidebarToggle";
@@ -429,6 +429,9 @@ function InboxRow(props: {
   onRemove: () => void;
 }) {
   const { item, pr, busy, starting } = props;
+  // New reviews run on the agent and model chosen in Settings.
+  const reviewAgent = useStore((s) => s.settings.reviewAgent) || "claude";
+  const reviewModel = useStore((s) => s.settings.reviewModel);
   const triage = item.triage;
   const priority = priorityOf(item);
   const stale = triage?.status === "done" && triage.seenUpdate !== item.updatedAt;
@@ -491,8 +494,13 @@ function InboxRow(props: {
           </span>
         )}
         <span className="inbox-actions">
-          <button className="button small primary" disabled={busy} onClick={props.onReview}>
-            {starting ? "Starting…" : item.chatId ? "Open agent review" : "Have Claude review it"}
+          <button
+            className="button small primary"
+            disabled={busy}
+            title={item.chatId ? undefined : `Reviews with ${AGENT_NAMES[reviewAgent]}${reviewModel ? ` (${reviewModel})` : ""}; change it in Settings → Reviews`}
+            onClick={props.onReview}
+          >
+            {starting ? "Starting…" : item.chatId ? "Open agent review" : `Have ${AGENT_NAMES[reviewAgent]} review it`}
           </button>
           <button className="button small" onClick={props.onOpen}>
             Open on GitHub
