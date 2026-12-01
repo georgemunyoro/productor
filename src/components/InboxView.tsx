@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
+import { useUi } from "../ui";
 import type { InboxItem, PrStatus, TriagePriority } from "../types";
 import { InboxTabs } from "./InboxTabs";
 import { prChips } from "./PrStatusMarks";
@@ -155,6 +156,78 @@ export function InboxView() {
       ].filter((s) => s.items.length > 0)
     : [{ key: "all", label: "", items }];
 
+  // Keyboard triage: one item is current, and single keys act on it.
+  const ordered = sections.flatMap((s) => s.items);
+  const [currentId, setCurrentId] = useState<string | null>(null);
+  const current = ordered.find((i) => i.id === currentId) ?? null;
+  const keys = useRef({ ordered, current, untriaged, running });
+  keys.current = { ordered, current, untriaged, running };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select, [contenteditable=true]")) return;
+      const ui = useUi.getState();
+      if (ui.paletteOpen || ui.reviewOpen) return;
+      const { ordered, current, untriaged, running } = keys.current;
+      const at = current ? ordered.indexOf(current) : -1;
+      const move = (step: number) => {
+        const next = ordered[Math.min(ordered.length - 1, Math.max(0, at < 0 ? 0 : at + step))];
+        if (next) setCurrentId(next.id);
+      };
+      const store = useStore.getState();
+      switch (e.key) {
+        case "j":
+        case "ArrowDown":
+          move(1);
+          break;
+        case "k":
+        case "ArrowUp":
+          move(-1);
+          break;
+        case "r":
+          if (!current || store.reviewingItemId) return;
+          // Starts the review and stays here, for going down the list.
+          if (!current.chatId) void store.reviewInboxItems([current]);
+          move(1);
+          break;
+        case "Enter":
+          if (!current || store.reviewingItemId) return;
+          void store.reviewInboxItem(current);
+          break;
+        case "o":
+          if (!current) return;
+          if (!current.read) void store.markInboxRead(current.id);
+          api.openUrl(current.url).catch(store.reportError);
+          break;
+        case "x": {
+          if (!current) return;
+          // The next one along becomes current, or the one before at the end.
+          const after = ordered[at + 1] ?? ordered[at - 1];
+          setCurrentId(after?.id ?? null);
+          void store.deleteInboxItem(current.id);
+          break;
+        }
+        case "t":
+          if (running > 0) return;
+          void store.triageInbox(untriaged === 0);
+          break;
+        case "Escape":
+          if (!current) return;
+          setCurrentId(null);
+          break;
+        default:
+          return;
+      }
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  useEffect(() => {
+    if (currentId) document.querySelector(`[data-inbox-id="${currentId}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [currentId]);
+
   const refresh = async () => {
     setRefreshing(true);
     await refreshInbox();
@@ -198,6 +271,10 @@ export function InboxView() {
       )}
       {all.length > 0 && (
         <div className="filters">
+          <span className="inbox-keys" title="Keyboard triage">
+            <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>r</kbd> review · <kbd>↵</kbd> open · <kbd>o</kbd> GitHub ·{" "}
+            <kbd>x</kbd> remove · <kbd>t</kbd> triage
+          </span>
           <input
             type="search"
             aria-label="Search the inbox"
@@ -317,6 +394,8 @@ export function InboxView() {
                     <InboxRow
                       key={item.id}
                       item={item}
+                      current={item.id === currentId}
+                      onSelect={() => setCurrentId(item.id)}
                       pr={prOf(item)}
                       busy={reviewingItemId !== null}
                       starting={reviewingItemId === item.id}
@@ -340,6 +419,8 @@ export function InboxView() {
 
 function InboxRow(props: {
   item: InboxItem;
+  current: boolean;
+  onSelect: () => void;
   pr: PrStatus | undefined;
   busy: boolean;
   starting: boolean;
@@ -352,7 +433,12 @@ function InboxRow(props: {
   const priority = priorityOf(item);
   const stale = triage?.status === "done" && triage.seenUpdate !== item.updatedAt;
   return (
-    <li className={"inbox-item" + (item.read ? "" : " unread")}>
+    <li
+      className={"inbox-item" + (item.read ? "" : " unread") + (props.current ? " current" : "")}
+      data-inbox-id={item.id}
+      aria-current={props.current || undefined}
+      onClick={props.onSelect}
+    >
       <div className="inbox-main">
         <span className="inbox-top">
           <span className={`dot ${STATUS[item.status].dot}`} aria-hidden />
