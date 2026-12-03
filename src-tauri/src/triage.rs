@@ -21,7 +21,8 @@ use crate::{now_ms, AppState};
 /// own rules.
 pub const DEFAULT_RULES: &str = "Review now: asked of me by name and small enough to get through quickly, \
 re-requests after I already reviewed, or anything someone is blocked on (a fix for something broken, \
-a hotfix, a release, a pull request others are stacked on).\n\
+a hotfix, a release, a pull request others are stacked on), and anything people asked for in Slack, which they \
+raise when they need it soon.\n\
 Review today: ordinary features and fixes asked of me or my team that are ready for review.\n\
 Can wait: big or exploratory changes and refactors no one is waiting on, and team requests others on the team \
 are likely to pick up.\n\
@@ -192,6 +193,9 @@ fn describe(item: &InboxItem, pr: &Value, diff: &str, me: &str, ownership: Optio
             format!("the user's team(s) {}", item.teams.join(", "))
         }
     ));
+    if let Some(note) = crate::inbox::slack_note(item) {
+        line(note);
+    }
     line(format!("Opened: {}; last updated: {}", text(&pr["createdAt"]), item.updated_at));
     line(format!("Branch: {} into {}", text(&pr["headRefName"]), text(&pr["baseRefName"])));
     if pr["isDraft"] == true {

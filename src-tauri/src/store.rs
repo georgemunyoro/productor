@@ -226,6 +226,61 @@ pub struct InboxItem {
     pub dismissed: bool,
     /// What a quick read of the pull request made of it, once triaged.
     pub triage: Option<Triage>,
+    /// The agent's brief on it, written in the chat `chat_id` before any
+    /// review: "" (none), "running", "ready" or "failed".
+    pub brief: String,
+    /// Where people asked for it in the Slack channels the user watches,
+    /// newest first, while the pull request still needs a review.
+    pub slack: Vec<SlackAsk>,
+}
+
+/// A message in a watched Slack channel that links a pull request.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SlackAsk {
+    /// `owner/name`, lowercased, and the pull request's number.
+    pub repo: String,
+    pub number: i64,
+    /// The channel's name, without the #, and its ID.
+    pub channel: String,
+    pub channel_id: String,
+    /// Who posted it, by display name.
+    pub author: String,
+    /// The message as plain text, cut short if long.
+    pub text: String,
+    /// Slack's timestamp for the message, which is also its ID.
+    pub ts: String,
+    /// A link that opens the message in Slack.
+    pub link: String,
+    /// The message mentions the user by name.
+    pub mentions_me: bool,
+}
+
+/// What Productor keeps between checks of Slack.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SlackData {
+    /// The user's Slack ID, once known.
+    pub me: String,
+    /// Watched channels by name, with their IDs and the newest message read.
+    pub channels: Vec<SlackChannel>,
+    /// Every pull request link found in the last couple of weeks, whatever
+    /// its state on GitHub, so each check can look again.
+    pub asks: Vec<SlackAsk>,
+    /// Tools Claude Code offers besides the Slack ones Productor needs; they
+    /// are switched off for its reads, which keeps them cheap.
+    pub other_tools: Vec<String>,
+    /// The first check has been made, so later finds are news.
+    pub synced: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SlackChannel {
+    pub name: String,
+    pub id: String,
+    /// The `ts` of the newest message read, from which the next read starts.
+    pub seen: String,
 }
 
 /// A quick read of a pull request waiting on the user: what it does and how
@@ -281,6 +336,9 @@ pub struct Settings {
     pub review_agent: String,
     /// The model reviews use; empty leaves it to the agent.
     pub review_model: String,
+    /// Slack channels, by name, whose messages linking pull requests count
+    /// as review requests.
+    pub slack_channels: Vec<String>,
 }
 
 impl Default for Settings {
@@ -296,6 +354,7 @@ impl Default for Settings {
             triage_rules: String::new(),
             review_agent: String::new(),
             review_model: String::new(),
+            slack_channels: Vec::new(),
         }
     }
 }
@@ -323,6 +382,8 @@ pub struct Data {
     pub titles_checked_with_forks: bool,
     #[serde(default)]
     pub settings: Settings,
+    #[serde(default)]
+    pub slack: SlackData,
 }
 
 pub struct Store {

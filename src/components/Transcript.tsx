@@ -4,7 +4,8 @@ import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import { api } from "../api";
 import { usePanel } from "../panelStore";
-import { splitReplies, splitReviews, splitVideos, type Video } from "../replies";
+import { splitBriefs, splitReplies, splitReviews, splitVideos, type Video } from "../replies";
+import { BriefCard } from "./BriefCard";
 import { ChatContext, ReviewCard } from "./ReviewCard";
 import { useStore } from "../store";
 import type { AgentEvent } from "../types";
@@ -274,10 +275,19 @@ const Prose = memo(function Prose(props: { text: string; copyable?: boolean }) {
   // Replies drafted for review threads are read and sent from the diff.
   // Each review of a pull request is laid out as a page of its own.
   // Videos an agent rendered play in place.
-  const { text, drafted, reviews, writing, videos } = useMemo(() => {
+  // So is a brief on one.
+  const { text, drafted, reviews, briefs, writing, videos } = useMemo(() => {
     const replies = splitReplies(props.text);
     const videos = splitVideos(replies.text);
-    return { ...splitReviews(videos.text), drafted: replies.drafted, videos: videos.videos };
+    const briefed = splitBriefs(videos.text);
+    const reviewed = splitReviews(briefed.text);
+    return {
+      ...reviewed,
+      briefs: briefed.briefs,
+      writing: reviewed.writing || briefed.writing,
+      drafted: replies.drafted,
+      videos: videos.videos,
+    };
   }, [props.text]);
   return (
     <div className="prose">
@@ -292,6 +302,9 @@ const Prose = memo(function Prose(props: { text: string; copyable?: boolean }) {
       {writing && <p className="working">Writing…</p>}
       {videos.map((video) => (
         <VideoCard key={video.path} video={video} />
+      ))}
+      {briefs.map((brief, i) => (
+        <BriefCard key={`brief:${brief.repo}#${brief.number ?? i}`} brief={brief} />
       ))}
       {reviews.map((review, i) => (
         <ReviewCard key={`${review.repo}#${review.number ?? i}`} review={review} />

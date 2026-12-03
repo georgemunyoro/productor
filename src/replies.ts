@@ -120,16 +120,16 @@ function readReview(raw: Record<string, unknown>): Review {
 }
 
 /**
- * Separates an agent's message from the review blocks it ends with, one per
- * pull request. `writing` is set while a block is still arriving.
+ * Takes the JSON blocks marked by `fence` out of an agent's message, read
+ * by `read`. `writing` is set while a block is still arriving.
  */
-export function splitReviews(text: string): { text: string; reviews: Review[]; writing: boolean } {
-  const reviews: Review[] = [];
+function splitBlocks<T>(text: string, fence: string, read: (raw: Record<string, unknown>) => T) {
+  const blocks: T[] = [];
   const kept: string[] = [];
   let from = 0;
   let writing = false;
   for (;;) {
-    const start = text.indexOf(REVIEW_FENCE, from);
+    const start = text.indexOf(fence, from);
     if (start < 0) {
       kept.push(text.slice(from));
       break;
@@ -142,7 +142,7 @@ export function splitReviews(text: string): { text: string; reviews: Review[]; w
       break;
     }
     try {
-      reviews.push(readReview(JSON.parse(text.slice(open, end))));
+      blocks.push(read(JSON.parse(text.slice(open, end))));
     } catch {
       // Not what was asked for; show it as it was written.
       kept.push(text.slice(start, end));
@@ -151,7 +151,106 @@ export function splitReviews(text: string): { text: string; reviews: Review[]; w
     const close = text.slice(from).match(/^\s*```/);
     if (close) from += close[0].length;
   }
-  return { text: kept.map((t) => t.trim()).filter(Boolean).join("\n\n"), reviews, writing };
+  return { text: kept.map((t) => t.trim()).filter(Boolean).join("\n\n"), blocks, writing };
+}
+
+/**
+ * Separates an agent's message from the review blocks it ends with, one per
+ * pull request. `writing` is set while a block is still arriving.
+ */
+export function splitReviews(text: string): { text: string; reviews: Review[]; writing: boolean } {
+  const { blocks, ...rest } = splitBlocks(text, REVIEW_FENCE, readReview);
+  return { ...rest, reviews: blocks };
+}
+
+const BRIEF_FENCE = "```productor-brief";
+
+export type RiskLevel = "high" | "medium" | "low";
+
+/** Something in a pull request that could go wrong, and how to find out. */
+export interface Risk {
+  level: RiskLevel;
+  title: string;
+  explanation: string;
+  path: string;
+  line: number | null;
+  check: string;
+}
+
+/** One stop on a walk through a pull request. */
+export interface TourStop {
+  title: string;
+  explanation: string;
+  files: string[];
+  kind: "core" | "supporting" | "mechanical";
+  /** Why this stop deserves a careful look; empty if it does not. */
+  lookClosely: string;
+}
+
+/** An agent's brief on a pull request: enough to review it without reading the code. */
+export interface Brief {
+  repo: string;
+  number: number | null;
+  title: string;
+  gist: string;
+  background: string;
+  behaviour: { who: string; before: string; after: string }[];
+  tour: TourStop[];
+  risks: Risk[];
+  blastRadius: string;
+  tests: { covered: string; missing: string };
+  focus: string;
+  size: { files: number; meaningful: number } | null;
+}
+
+function readBrief(raw: Record<string, unknown>): Brief {
+  const levels: RiskLevel[] = ["high", "medium", "low"];
+  const kinds: TourStop["kind"][] = ["core", "supporting", "mechanical"];
+  const tests = raw.tests && typeof raw.tests === "object" ? (raw.tests as Record<string, unknown>) : {};
+  const size = raw.size && typeof raw.size === "object" ? (raw.size as Record<string, unknown>) : null;
+  const tour = list(raw.tour).map((t) => ({
+    title: str(t.title),
+    explanation: str(t.explanation),
+    files: Array.isArray(t.files) ? t.files.map(str).filter(Boolean) : [],
+    kind: kinds.find((k) => k === str(t.kind)) ?? "supporting",
+    lookClosely: str(t.look_closely ?? t.lookClosely),
+  }));
+  return {
+    repo: str(raw.repo).toLowerCase(),
+    number: typeof raw.number === "number" ? raw.number : null,
+    title: str(raw.title),
+    gist: str(raw.gist),
+    background: str(raw.background),
+    behaviour: list(raw.behaviour)
+      .map((b) => ({ who: str(b.who), before: str(b.before), after: str(b.after) }))
+      .filter((b) => b.before || b.after),
+    // Mechanical stops go last whatever order they came in.
+    tour: [...tour.filter((t) => t.kind !== "mechanical"), ...tour.filter((t) => t.kind === "mechanical")],
+    risks: list(raw.risks)
+      .map((r) => ({
+        level: levels.find((l) => l === str(r.level)) ?? "medium",
+        title: str(r.title),
+        explanation: str(r.explanation),
+        path: str(r.path),
+        line: typeof r.line === "number" ? r.line : null,
+        check: str(r.check),
+      }))
+      .filter((r) => r.title)
+      .sort((a, b) => levels.indexOf(a.level) - levels.indexOf(b.level)),
+    blastRadius: str(raw.blast_radius ?? raw.blastRadius),
+    tests: { covered: str(tests.covered), missing: str(tests.missing) },
+    focus: str(raw.focus),
+    size:
+      size && typeof size.files === "number"
+        ? { files: size.files, meaningful: typeof size.meaningful === "number" ? size.meaningful : size.files }
+        : null,
+  };
+}
+
+/** Separates an agent's message from the brief blocks in it. */
+export function splitBriefs(text: string): { text: string; briefs: Brief[]; writing: boolean } {
+  const { blocks, ...rest } = splitBlocks(text, BRIEF_FENCE, readBrief);
+  return { ...rest, briefs: blocks };
 }
 
 /** What a finding says as a comment on the pull request. */

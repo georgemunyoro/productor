@@ -5,7 +5,7 @@ import { rankFiles, tokenAt } from "../src/components/Composer";
 import { prChips } from "../src/components/PrStatusMarks";
 import { buildItems, groupWork } from "../src/components/Transcript";
 import { parseDiff, showsLine } from "../src/diff";
-import { splitReplies, splitReviews, splitVideos } from "../src/replies";
+import { splitBriefs, splitReplies, splitReviews, splitVideos } from "../src/replies";
 import { conversationMarkdown } from "../src/exportChat";
 import { highlightLine, languageFor } from "../src/highlight";
 import { configOf, EMPTY_FORM, formFromJson, formOf, joinCommand, splitCommand } from "../src/mcp";
@@ -258,5 +258,41 @@ describe("MCP server settings", () => {
     expect(formFromJson("https://s.test/mcp")).toBeNull();
     expect(formFromJson('{ "mcpServers": {} }')).toBeNull();
     expect(formFromJson('["a"]')).toBeNull();
+  });
+});
+
+describe("briefs", () => {
+  test("lay out risks worst first and mechanical changes last", () => {
+    const block = {
+      repo: "PostHog/posthog",
+      number: 7,
+      gist: "Caches cohort lookups.",
+      tour: [
+        { title: "Snapshots", kind: "mechanical", files: ["a.ambr"] },
+        { title: "The cache", kind: "core", files: ["cache.py"], look_closely: "Invalidation is new." },
+      ],
+      risks: [
+        { level: "low", title: "Slower first load" },
+        { level: "high", title: "Stale cohorts", path: "cache.py", line: 12 },
+        { level: "medium", title: "" },
+      ],
+      blast_radius: "Every insight with a cohort filter.",
+      size: { files: 9, meaningful: 2 },
+    };
+    const { text, briefs, writing } = splitBriefs("Here it is.\n\n```productor-brief\n" + JSON.stringify(block) + "\n```");
+    expect(text).toBe("Here it is.");
+    expect(writing).toBe(false);
+    const [brief] = briefs;
+    expect(brief.repo).toBe("posthog/posthog");
+    expect(brief.tour.map((t) => t.title)).toEqual(["The cache", "Snapshots"]);
+    expect(brief.tour[0].lookClosely).toBe("Invalidation is new.");
+    expect(brief.risks.map((r) => r.title)).toEqual(["Stale cohorts", "Slower first load"]);
+    expect(brief.blastRadius).toBe("Every insight with a cohort filter.");
+    expect(brief.size).toEqual({ files: 9, meaningful: 2 });
+  });
+
+  test("hide a brief while it is still arriving", () => {
+    const { text, briefs, writing } = splitBriefs('Reading it now.\n\n```productor-brief\n{"gist": "Cach');
+    expect([text, briefs.length, writing]).toEqual(["Reading it now.", 0, true]);
   });
 });

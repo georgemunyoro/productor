@@ -6,7 +6,7 @@ import {
 } from "@tauri-apps/plugin-notification";
 import { create } from "zustand";
 import { api, type Member } from "./api";
-import { AGENT_NAMES } from "./types";
+import { AGENT_NAMES, briefOnly } from "./types";
 import { useTerminals } from "./terminals";
 import { useUi } from "./ui";
 import type {
@@ -92,7 +92,10 @@ interface AppStore {
   /** Starts reviews of what pasted text links to, and shows the first. Resolves to whether any started. */
   startLinkReview: (text: string) => Promise<boolean>;
   /** Opens an item's review, starting one if there is none yet. */
+  /** Starts a review of the item, or opens the one under way. */
   reviewInboxItem: (item: InboxItem) => Promise<void>;
+  /** Starts a brief on the item, or opens its chat if it has one. */
+  briefInboxItem: (item: InboxItem) => Promise<void>;
   markInboxRead: (itemId: string | null) => Promise<void>;
   deleteInboxItem: (itemId: string) => Promise<void>;
   refreshInbox: () => Promise<void>;
@@ -329,6 +332,29 @@ export const useStore = create<AppStore>((set, get) => {
     void loadTranscript(chatId);
   };
 
+  /**
+   * Opens an inbox item's chat, starting it with `start` first. Starting can
+   * take a while the first time, when a bare repository's shared checkout
+   * has to be created.
+   */
+  const openInboxChat = async (item: InboxItem, start: () => Promise<string>) => {
+    if (get().reviewingItemId) return;
+    if (!item.read) void get().markInboxRead(item.id);
+    set({ reviewingItemId: item.id });
+    try {
+      const chatId = await start();
+      await get().refresh();
+      // A chat that was promoted now lives in a workspace.
+      const workspaceId = get().chats.find((c) => c.id === chatId)?.workspaceId;
+      if (workspaceId) select(workspaceId, chatId);
+      else selectQuick(chatId);
+    } catch (e) {
+      fail(e);
+    } finally {
+      set({ reviewingItemId: null });
+    }
+  };
+
   /** The chats a group-wide prompt goes to: one per workspace, plus quick chats. */
   const groupChats = (groupId: string): Chat[] => {
     const { workspaces, chats, selectedChatIds } = get();
@@ -349,7 +375,7 @@ export const useStore = create<AppStore>((set, get) => {
     inbox: [],
     prs: {},
     agentDefaults: { claudeModel: null, codexModel: null, codexFast: false },
-    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "", reviewAgent: "", reviewModel: "" },
+    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "", reviewAgent: "", reviewModel: "", slackChannels: [] },
     problems: {},
     claudeFastRefused: null,
     selectedView: null,
@@ -846,25 +872,11 @@ export const useStore = create<AppStore>((set, get) => {
       }
     },
 
-    reviewInboxItem: async (item) => {
-      if (get().reviewingItemId) return;
-      if (!item.read) void get().markInboxRead(item.id);
-      // Starting a review can take a while the first time, when a bare
-      // repository's shared checkout has to be created.
-      set({ reviewingItemId: item.id });
-      try {
-        const chatId = item.chatId ?? (await api.startReview(item.id));
-        await get().refresh();
-        // A review that was promoted now lives in a workspace.
-        const workspaceId = get().chats.find((c) => c.id === chatId)?.workspaceId;
-        if (workspaceId) select(workspaceId, chatId);
-        else selectQuick(chatId);
-      } catch (e) {
-        fail(e);
-      } finally {
-        set({ reviewingItemId: null });
-      }
-    },
+    reviewInboxItem: (item) =>
+      // A chat that has only written a brief goes on to review in place.
+      openInboxChat(item, () => (item.chatId && !briefOnly(item) ? Promise.resolve(item.chatId) : api.startReview(item.id))),
+
+    briefInboxItem: (item) => openInboxChat(item, () => (item.chatId ? Promise.resolve(item.chatId) : api.startBrief(item.id))),
 
     markInboxRead: async (itemId) => {
       try {
@@ -897,7 +909,7 @@ export const useStore = create<AppStore>((set, get) => {
       if (get().reviewingItemId) return;
       try {
         for (const item of items) {
-          if (item.chatId) continue;
+          if ((item.chatId && !briefOnly(item)) || item.brief === "running") continue;
           set({ reviewingItemId: item.id });
           if (!item.read) await api.markInboxRead(item.id);
           await api.startReview(item.id);

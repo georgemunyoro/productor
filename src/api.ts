@@ -77,6 +77,7 @@ export const api = {
   markInboxRead: (itemId: string | null) => invoke<void>("mark_inbox_read", { itemId }),
   deleteInboxItem: (itemId: string) => invoke<void>("delete_inbox_item", { itemId }),
   startReview: (itemId: string) => invoke<string>("start_review", { itemId }),
+  startBrief: (itemId: string) => invoke<string>("start_brief", { itemId }),
   refreshInbox: () => invoke<void>("refresh_inbox"),
   /** Starts triaging the inbox; resolves to how many pull requests are being read. */
   triageInbox: (again: boolean) => invoke<number>("triage_inbox", { again }),

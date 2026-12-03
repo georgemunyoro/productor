@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
 import { useUi } from "../ui";
-import { AGENT_NAMES, type InboxItem, type PrStatus, type TriagePriority } from "../types";
+import { AGENT_NAMES, briefOnly, type InboxItem, type PrStatus, type SlackAsk, type TriagePriority } from "../types";
 import { InboxTabs } from "./InboxTabs";
 import { prChips } from "./PrStatusMarks";
 import { SidebarToggle } from "./SidebarToggle";
@@ -13,6 +13,13 @@ const STATUS: Record<InboxItem["status"], { label: string; dot: string }> = {
   needs_approval: { label: "Agent needs approval", dot: "awaiting_permission" },
   done: { label: "Agent review ready", dot: "done" },
   failed: { label: "Agent review failed", dot: "failed" },
+};
+
+const BRIEF: Record<NonNullable<InboxItem["brief"]> & string, { label: string; tone: string }> = {
+  "": { label: "", tone: "muted" },
+  running: { label: "Writing brief…", tone: "running" },
+  ready: { label: "Brief ready", tone: "accent" },
+  failed: { label: "Brief failed", tone: "danger" },
 };
 
 const PRIORITIES: { key: TriagePriority; label: string; tone: string }[] = [
@@ -38,7 +45,7 @@ type Sort = "updated" | "oldest" | "requested" | "repo" | "author";
 
 interface Filters {
   text: string;
-  /** Who the review was asked of: "all", "me", "team", or "team:<name>" for one team. */
+  /** Who the review was asked of: "all", "me", "team", "slack", or "team:<name>" for one team. */
   asked: string;
   repo: string;
   review: "all" | "none" | "started" | "unread";
@@ -71,7 +78,10 @@ function loadFilters(): Filters {
 
 const isBot = (item: InboxItem) => item.author.endsWith("[bot]");
 
+const inSlack = (item: InboxItem) => (item.slack?.length ?? 0) > 0;
+
 function matches(item: InboxItem, f: Filters): boolean {
+  if (f.asked === "slack" && !inSlack(item)) return false;
   if (f.asked === "me" && !item.direct) return false;
   if (f.asked === "team" && item.direct) return false;
   if (f.asked.startsWith("team:") && !(item.teams ?? []).includes(f.asked.slice("team:".length))) return false;
@@ -82,7 +92,8 @@ function matches(item: InboxItem, f: Filters): boolean {
   if (f.hideBots && isBot(item)) return false;
   const needle = f.text.trim().toLowerCase();
   if (!needle) return true;
-  return `${item.title} ${item.repo} #${item.number} ${item.author} ${item.triage?.summary ?? ""}`.toLowerCase().includes(needle);
+  const asks = (item.slack ?? []).map((a) => `#${a.channel} ${a.author} ${a.text}`).join(" ");
+  return `${item.title} ${item.repo} #${item.number} ${item.author} ${item.triage?.summary ?? ""} ${asks}`.toLowerCase().includes(needle);
 }
 
 const COMPARE: Record<Sort, (a: InboxItem, b: InboxItem) => number> = {
@@ -92,6 +103,15 @@ const COMPARE: Record<Sort, (a: InboxItem, b: InboxItem) => number> = {
   repo: (a, b) => a.repo.localeCompare(b.repo) || b.number - a.number,
   author: (a, b) => a.author.localeCompare(b.author, undefined, { sensitivity: "base" }) || b.number - a.number,
 };
+
+/** How long ago a Slack message was posted, from its timestamp. */
+function slackAgo(ts: string): string {
+  const minutes = Math.max(0, Math.round((Date.now() - Number.parseFloat(ts) * 1000) / 60_000));
+  if (Number.isNaN(minutes)) return "";
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 60 * 24) return `${Math.round(minutes / 60)}h ago`;
+  return `${Math.round(minutes / (60 * 24))}d ago`;
+}
 
 function ago(iso: string): string {
   const then = Date.parse(iso);
@@ -106,6 +126,7 @@ export function InboxView() {
   const inbox = useStore((s) => s.inbox);
   const reviewingItemId = useStore((s) => s.reviewingItemId);
   const problem = useStore((s) => s.problems.inbox);
+  const slackProblem = useStore((s) => s.problems.slack);
   const prs = useStore((s) => s.prs);
   const chats = useStore((s) => s.chats);
   // Live state of the pull request, known once a review has been started.
@@ -113,7 +134,7 @@ export function InboxView() {
     const chat = chats.find((c) => c.id === item.chatId);
     return chat ? prs[chat.workspaceId ?? chat.id] : undefined;
   };
-  const { reviewInboxItem, reviewInboxItems, markInboxRead, deleteInboxItem, refreshInbox, triageInbox, reportError } =
+  const { reviewInboxItem, briefInboxItem, reviewInboxItems, markInboxRead, deleteInboxItem, refreshInbox, triageInbox, reportError } =
     useStore.getState();
   const [refreshing, setRefreshing] = useState(false);
   const [filters, setFilters] = useState(loadFilters);
@@ -139,7 +160,8 @@ export function InboxView() {
     asked: !filters.asked.startsWith("team:") || teams.includes(filters.asked.slice(5)) ? filters.asked : "all",
   };
   const items = useMemo(
-    () => all.filter((i) => matches(i, active)).sort(COMPARE[active.sort]),
+    // Asks in Slack come first: people raise them there when they need them soon.
+    () => all.filter((i) => matches(i, active)).sort((a, b) => Number(inSlack(b)) - Number(inSlack(a)) || COMPARE[active.sort](a, b)),
     [all, active],
   );
   const unread = all.filter((i) => !i.read).length;
@@ -188,12 +210,18 @@ export function InboxView() {
         case "r":
           if (!current || store.reviewingItemId) return;
           // Starts the review and stays here, for going down the list.
-          if (!current.chatId) void store.reviewInboxItems([current]);
+          void store.reviewInboxItems([current]);
           move(1);
+          break;
+        case "b":
+          if (!current || store.reviewingItemId) return;
+          void store.briefInboxItem(current);
           break;
         case "Enter":
           if (!current || store.reviewingItemId) return;
-          void store.reviewInboxItem(current);
+          // Opens whatever chat it has, brief or review; otherwise reviews.
+          if (current.chatId) void store.briefInboxItem(current);
+          else void store.reviewInboxItem(current);
           break;
         case "o":
           if (!current) return;
@@ -269,10 +297,13 @@ export function InboxView() {
           Could not check GitHub for review requests, so this list may be out of date: {problem}
         </div>
       )}
+      {slackProblem && (
+        <div className="banner">Could not check Slack for review requests: {slackProblem}</div>
+      )}
       {all.length > 0 && (
         <div className="filters">
           <span className="inbox-keys" title="Keyboard triage">
-            <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>r</kbd> review · <kbd>↵</kbd> open · <kbd>o</kbd> GitHub ·{" "}
+            <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>r</kbd> review · <kbd>b</kbd> brief · <kbd>↵</kbd> open · <kbd>o</kbd> GitHub ·{" "}
             <kbd>x</kbd> remove · <kbd>t</kbd> triage
           </span>
           <input
@@ -290,6 +321,7 @@ export function InboxView() {
             <option value="all">Asked of anyone</option>
             <option value="me">Asked of me</option>
             <option value="team">Asked of my teams</option>
+            {all.some(inSlack) && <option value="slack">Asked in Slack</option>}
             {teams.length > 0 && (
               <optgroup label="Asked of one team">
                 {teams.map((team) => (
@@ -358,7 +390,7 @@ export function InboxView() {
           {all.length === 0 && (
             <p className="transcript-empty">
               Pull requests waiting for your review appear here. Productor checks GitHub every
-              couple of minutes while it is open.
+              couple of minutes while it is open, and the Slack channels you name in Settings.
             </p>
           )}
           {all.length > 0 && items.length === 0 && (
@@ -370,7 +402,7 @@ export function InboxView() {
             </p>
           )}
           {sections.map((section) => {
-            const unreviewed = section.items.filter((i) => !i.chatId);
+            const unreviewed = section.items.filter((i) => (!i.chatId || briefOnly(i)) && i.brief !== "running");
             return (
               <section key={section.key} className="inbox-section">
                 {grouped && (
@@ -400,6 +432,7 @@ export function InboxView() {
                       busy={reviewingItemId !== null}
                       starting={reviewingItemId === item.id}
                       onReview={() => reviewInboxItem(item)}
+                      onBrief={() => briefInboxItem(item)}
                       onOpen={() => {
                         if (!item.read) void markInboxRead(item.id);
                         api.openUrl(item.url).catch(reportError);
@@ -425,6 +458,7 @@ function InboxRow(props: {
   busy: boolean;
   starting: boolean;
   onReview: () => void;
+  onBrief: () => void;
   onOpen: () => void;
   onRemove: () => void;
 }) {
@@ -435,6 +469,7 @@ function InboxRow(props: {
   const triage = item.triage;
   const priority = priorityOf(item);
   const stale = triage?.status === "done" && triage.seenUpdate !== item.updatedAt;
+  const briefed = briefOnly(item);
   return (
     <li
       className={"inbox-item" + (item.read ? "" : " unread") + (props.current ? " current" : "")}
@@ -444,7 +479,7 @@ function InboxRow(props: {
     >
       <div className="inbox-main">
         <span className="inbox-top">
-          <span className={`dot ${STATUS[item.status].dot}`} aria-hidden />
+          <span className={`dot ${briefed && item.brief === "running" ? "running" : STATUS[item.status].dot}`} aria-hidden />
           <span className="inbox-title">{item.title}</span>
         </span>
         <span className="inbox-meta">
@@ -461,6 +496,12 @@ function InboxRow(props: {
               Changed since triage
             </span>
           )}
+          {inSlack(item) && (
+            <span className="chip tone-accent" title="Someone asked for this review in a Slack channel you watch">
+              Asked in {[...new Set(item.slack!.map((a) => `#${a.channel}`))].join(", ")}
+            </span>
+          )}
+          {item.source !== "slack" && (
           <span className={"chip" + (item.direct ? " direct" : "")}>
             {item.source === "link"
               ? "You asked for this"
@@ -470,7 +511,11 @@ function InboxRow(props: {
                   ? `Asked of ${item.teams.join(", ")}`
                   : "Asked of your team"}
           </span>
-          <span className={`chip ${item.status}`}>{STATUS[item.status].label}</span>
+          )}
+          {item.brief ? (
+            briefOnly(item) && <span className={`chip tone-${BRIEF[item.brief].tone}`}>{BRIEF[item.brief].label}</span>
+          ) : null}
+          {!briefOnly(item) && <span className={`chip ${item.status}`}>{STATUS[item.status].label}</span>}
           {pr &&
             prChips(pr).map((chip) => (
               <span key={chip.label} className={`chip tone-${chip.tone}`} title={chip.title}>
@@ -478,6 +523,7 @@ function InboxRow(props: {
               </span>
             ))}
         </span>
+        {inSlack(item) && <SlackQuote ask={item.slack![0]} more={item.slack!.length - 1} />}
         {triage?.summary && <span className="inbox-triage">{triage.summary}</span>}
         {triage?.reason && (
           <span className="inbox-reason">
@@ -489,19 +535,44 @@ function InboxRow(props: {
         )}
         {item.summary && (
           <span className="inbox-summary">
-            {triage?.summary && <strong>Agent review: </strong>}
+            {briefOnly(item) ? <strong>Brief: </strong> : triage?.summary && <strong>Agent review: </strong>}
             {item.summary}
           </span>
         )}
         <span className="inbox-actions">
+          {briefed && (
+            <button className="button small primary" disabled={busy} onClick={props.onBrief}>
+              {item.brief === "running" ? "Open brief" : "Read brief"}
+            </button>
+          )}
           <button
-            className="button small primary"
-            disabled={busy}
-            title={item.chatId ? undefined : `Reviews with ${AGENT_NAMES[reviewAgent]}${reviewModel ? ` (${reviewModel})` : ""}; change it in Settings → Reviews`}
+            className={"button small" + (briefed ? "" : " primary")}
+            disabled={busy || item.brief === "running"}
+            title={
+              item.brief === "running"
+                ? "Wait for the brief; the review then carries on in the same chat"
+                : item.chatId && !briefed
+                  ? undefined
+                  : `Reviews with ${AGENT_NAMES[reviewAgent]}${reviewModel ? ` (${reviewModel})` : ""}; change it in Settings → Reviews`
+            }
             onClick={props.onReview}
           >
-            {starting ? "Starting…" : item.chatId ? "Open agent review" : `Have ${AGENT_NAMES[reviewAgent]} review it`}
+            {starting && !briefed
+              ? "Starting…"
+              : item.chatId && !briefed
+                ? "Open agent review"
+                : `Have ${AGENT_NAMES[reviewAgent]} review it`}
           </button>
+          {!item.chatId && item.number > 0 && (
+            <button
+              className="button small"
+              disabled={busy}
+              title="An agent reads the pull request and the code around it, and explains what it changes and where the risks are, so you can review without reading the diff"
+              onClick={props.onBrief}
+            >
+              Brief me
+            </button>
+          )}
           <button className="button small" onClick={props.onOpen}>
             Open on GitHub
           </button>
@@ -511,5 +582,28 @@ function InboxRow(props: {
         ×
       </button>
     </li>
+  );
+}
+
+/** The latest Slack message asking for this review, as the person wrote it. */
+function SlackQuote({ ask, more }: { ask: SlackAsk; more: number }) {
+  return (
+    <span className="inbox-slack">
+      <q>{ask.text}</q>
+      <span className="inbox-slack-who">
+        {ask.author} in #{ask.channel}, {slackAgo(ask.ts)}
+        {more > 0 && ` · asked ${more} more time${more === 1 ? "" : "s"}`} ·{" "}
+        <a
+          href={ask.link}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            void api.openUrl(ask.link);
+          }}
+        >
+          Open in Slack
+        </a>
+      </span>
+    </span>
   );
 }

@@ -98,6 +98,9 @@ export interface PermissionRequest {
 }
 
 /** A pull request on GitHub that is waiting for the user's review. */
+/** The item's chat has written a brief and not been asked to review yet. */
+export const briefOnly = (item: InboxItem) => Boolean(item.chatId && item.brief && item.status === "new");
+
 export interface InboxItem {
   id: string;
   kind: "review_request";
@@ -127,6 +130,26 @@ export interface InboxItem {
   dismissed: boolean;
   /** A quick read of the pull request: what it does and how soon to review it. */
   triage?: Triage | null;
+  /** The agent's brief, written in `chatId` before any review: "" (none), running, ready or failed. */
+  brief?: "" | "running" | "ready" | "failed";
+  /** Where people asked for it in watched Slack channels, newest first. */
+  slack?: SlackAsk[];
+}
+
+/** A message in a watched Slack channel that links a pull request. */
+export interface SlackAsk {
+  repo: string;
+  number: number;
+  /** The channel's name, without the #. */
+  channel: string;
+  channelId: string;
+  author: string;
+  text: string;
+  /** Slack's timestamp for the message: seconds since 1970, with a fraction. */
+  ts: string;
+  /** Opens the message in Slack. */
+  link: string;
+  mentionsMe: boolean;
 }
 
 export type TriagePriority = "now" | "today" | "later" | "skip";
@@ -192,6 +215,8 @@ export interface Settings {
   reviewAgent: "" | AgentKind;
   /** The model reviews use; empty leaves it to the agent. */
   reviewModel: string;
+  /** Slack channels, by name, whose messages linking pull requests count as review requests. */
+  slackChannels: string[];
 }
 
 export interface ThreadComment {

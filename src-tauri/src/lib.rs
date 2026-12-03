@@ -1,5 +1,7 @@
 mod agent;
 mod antigravity;
+mod brief;
+mod slack;
 mod codex;
 mod discussion;
 mod files;
@@ -737,9 +739,17 @@ async fn start_review(app: AppHandle, item_id: String) -> Result<String, String>
     inbox::start_review(&app, &item_id).await
 }
 
+/// Has an agent brief the user on the pull request behind an inbox item.
+#[tauri::command]
+async fn start_brief(app: AppHandle, item_id: String) -> Result<String, String> {
+    inbox::start_brief(&app, &item_id).await
+}
+
 /// Checks GitHub for review requests now instead of waiting for the next poll.
 #[tauri::command]
 async fn refresh_inbox(app: AppHandle) -> Result<(), String> {
+    // Slack is slower to read; it reports through the inbox when done.
+    slack::check_soon(&app);
     inbox::sync(&app).await
 }
 
@@ -1354,6 +1364,7 @@ fn set_settings(app: AppHandle, state: State<AppState>, settings: store::Setting
         || old.review_auto_post != settings.review_auto_post
         || old.voice != settings.voice;
     let turned_on_full_auto = settings.full_auto && !store.data.settings.full_auto;
+    let slack_changed = old.slack_channels != settings.slack_channels;
     store.data.settings = settings;
     store.data.settings.editor = store.data.settings.editor.trim().to_string();
     store.save()?;
@@ -1364,6 +1375,9 @@ fn set_settings(app: AppHandle, state: State<AppState>, settings: store::Setting
     }
     if turned_on_full_auto {
         agent::allow_all_pending(&app);
+    }
+    if slack_changed {
+        slack::check_soon(&app);
     }
     Ok(())
 }
@@ -1608,6 +1622,7 @@ pub fn run() {
                 problems: Default::default(),
             });
             inbox::start(app.handle().clone());
+            slack::start(app.handle().clone());
             naming::start(app.handle().clone());
             pr::start(app.handle().clone());
             // Shut down agent processes that have sat unused for a while.
@@ -1652,6 +1667,7 @@ pub fn run() {
             mark_inbox_read,
             delete_inbox_item,
             start_review,
+            start_brief,
             refresh_inbox,
             triage_inbox,
             open_url,

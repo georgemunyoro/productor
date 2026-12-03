@@ -57,6 +57,10 @@ const prs: Record<string, PrStatus> = {
   w3: pr(105800, "fix(rules): reject invalid regexes before they reach the database", { ci: "pending" }),
   q2: pr(68930, "fix(query): let comparisons bind to aliased expressions again", { mergeable: "conflicting" }),
 };
+const slackAsk = (number: number, author: string, channel: string, text: string, hoursAgo: number, mentionsMe = false) => {
+  const ts = `${Math.floor((now - hoursAgo * 3600_000) / 1000)}.000100`;
+  return { repo: "northwind/atlas", number, channel, channelId: "C01", author, text, ts, link: `https://slack.com/archives/C01/p${ts.replace(".", "")}`, mentionsMe };
+};
 const item = (id: string, number: number, title: string, extra: Partial<InboxItem>): InboxItem => ({
   id, kind: "review_request", repo: "northwind/atlas", number, title, author: "ann", url: `https://github.com/northwind/atlas/pull/${number}`,
   chatId: null, status: "new", summary: "", createdAt: now, updatedAt: new Date(now - 3600_000 * number % 90_000_000).toISOString(),
@@ -66,10 +70,17 @@ const inbox: InboxItem[] = [
   item("i1", 68930, "fix(query): let comparisons bind to aliased expressions again", { direct: true, chatId: "q2", status: "done", read: false, author: "mira", summary: "Comparisons written after an alias were read as part of the alias, so those queries failed. This teaches the parser to finish the alias first. 3 findings." }),
   item("i2", 105800, "fix(rules): reject invalid regexes before they reach the database", { chatId: "c4", status: "running", author: "tomas", teams: ["Team Rules"] }),
   item("i3", 113716, "fix(query): parse operators after aliases in function arguments", { read: false, author: "ravi", teams: ["hogql"] }),
-  item("i4", 100089, "refactor(query): split literal folding helpers", { author: "june", teams: ["hogql", "Team Query Performance"] }),
+  item("i4", 100089, "refactor(query): split literal folding helpers", {
+    author: "june", teams: ["hogql", "Team Query Performance"],
+    slack: [slackAsk(100089, "june", "team-query-performance", "Need a stamp from someone on query perf, it only moves code around :pray:", 20), slackAsk(100089, "june", "query", "Could I get a review on this one? github.com/northwind/atlas/pull/100089", 50)],
+  }),
   item("i5", 18375, "docs: add the new retry options to the client guide", { repo: "northwind/docs", author: "docs-bot[bot]" }),
   item("i6", 114020, "fix(billing): stop double-charging on plan downgrade", { direct: true, read: false, author: "lena" }),
   item("i7", 113999, "feat(exports): stream large CSV exports instead of buffering", { author: "omar", teams: ["Team Exports"] }),
+  item("i8", 114102, "fix(query): return defaults for missing map keys on the new engine", {
+    read: false, author: "thiago", source: "slack",
+    slack: [slackAsk(114102, "thiago", "query", "A couple more engine compatibility fixes <> clickhouse:\ngithub.com/northwind/atlas/pull/114102\ngithub.com/northwind/atlas/pull/114103", 3)],
+  }),
 ];
 
 // Some of the inbox has been triaged; the rest waits for the Triage button.
@@ -122,6 +133,33 @@ const REVIEW = {
     comments: [{ path: "atlas/query/visitor.py", line: 212, body: "This shortcut also fires when the alias renames something else (`toString(price) AS price`), so later comparisons treat text as a number and return wrong rows. Could it only apply when the alias points at the same column?" }],
   },
   posted: false,
+};
+
+const BRIEF = {
+  repo: "acme/atlas",
+  number: 71204,
+  title: "Cache cohort membership per team",
+  gist: "Insights filtered by a cohort now read who is in it from a per-team cache instead of working it out on every query, which makes them about 4x faster on large teams.",
+  background: "A **cohort** is a saved group of people, like \"users who signed up last week\". When an insight is filtered by one, the query works out who is in the cohort first, every time it runs, which is slow for teams with millions of people.",
+  behaviour: [
+    { who: "People viewing an insight filtered by a cohort", before: "Each load recomputed the cohort, taking up to 9 seconds on large teams.", after: "Loads read the cached members and take about 2 seconds. A cohort edited in the last few minutes may show its old members until the cache refreshes." },
+    { who: "The nightly cohort job", before: "Recalculated cohorts only for the cohorts page.", after: "Also refreshes the cache, so it now runs about 20% longer." },
+  ],
+  tour: [
+    { title: "A cache of who is in each cohort", explanation: "A new table holds each team's cohort members, keyed by cohort and version. Reading a cohort checks it first and falls back to working it out when it is missing.", files: ["atlas/cohorts/cache.py", "atlas/migrations/0412_cohort_cache.py"], kind: "core", look_closely: "Invalidation relies on the cohort's version number, which is not bumped when a cohort's filters are edited through the API." },
+    { title: "Queries read from the cache", explanation: "The insight query builder swaps the inline cohort subquery for a lookup on the new table, but only when the cache is fresh for that version.", files: ["atlas/queries/cohort_filter.py"], kind: "core", look_closely: "" },
+    { title: "The nightly job fills the cache", explanation: "After recalculating a cohort, the job writes its members to the cache in batches of 10,000.", files: ["atlas/tasks/cohorts.py"], kind: "supporting", look_closely: "" },
+    { title: "Query snapshots", explanation: "Regenerated snapshots for the new SQL shape.", files: ["a.ambr", "b.ambr", "c.ambr", "d.ambr", "e.ambr"], kind: "mechanical", look_closely: "" },
+  ],
+  risks: [
+    { level: "high", title: "Cohorts edited through the API keep their old members", explanation: "Editing a cohort's filters with `PATCH /api/cohorts/:id` does not bump its version, so queries keep reading the old cache until the next nightly run. Someone who narrows a cohort sees the old, larger numbers for up to a day.", path: "atlas/api/cohort.py", line: 214, check: "Edit a cohort through the API and query an insight filtered by it; or ask the author whether the API path calls `bump_version`." },
+    { level: "medium", title: "The migration locks a busy table", explanation: "Adding the index without `CONCURRENTLY` locks the cohort table while it builds, a few minutes on large instances.", path: "atlas/migrations/0412_cohort_cache.py", line: 18, check: "Check whether the index is created concurrently." },
+    { level: "low", title: "The nightly job runs longer", explanation: "Filling the cache adds about 20% to the job.", path: "", line: null, check: "" },
+  ],
+  blast_radius: "Every query that filters by a cohort goes through the changed builder: insights, funnels, feature flag targeting previews and exports.",
+  tests: { covered: "Reading from the cache, falling back when it is missing, and the nightly job writing it.", missing: "Nothing tests that editing a cohort makes the cache stale." },
+  focus: "Spend it on the first risk: whether every way of editing a cohort invalidates the cache. The rest is a well-tested swap of one subquery for a lookup.",
+  size: { files: 11, meaningful: 4 },
 };
 
 const transcripts: Record<string, AgentEvent[]> = {
@@ -257,7 +295,7 @@ let mcpServers: { name: string; config: Record<string, unknown> }[] = [
   { name: "sentry", config: { type: "http", url: "https://mcp.sentry.dev/mcp" } },
 ];
 
-let settings: Record<string, unknown> = { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "", reviewAgent: "", reviewModel: "" };
+let settings: Record<string, unknown> = { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "", reviewAgent: "", reviewModel: "", slackChannels: [] };
 
 const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
   set_settings: (args) => {
@@ -310,6 +348,30 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
     const created = chat("q" + Date.now() + itemId, { repoId: "r1", cwd: "/Users/dev/code/atlas", title: `Review #${target.number}`, turns: 1, inboxId: target.id });
     chats.push(created);
     Object.assign(target, { chatId: created.id, status: "running", read: true });
+    return created.id;
+  },
+  start_brief: ({ itemId }) => {
+    const at = inbox.findIndex((i) => i.id === itemId);
+    const target = inbox[at];
+    const created = chat("b" + Date.now() + itemId, { repoId: "r1", cwd: "/Users/dev/code/atlas", title: `Brief #${target.number}`, turns: 1, inboxId: target.id, linkedPr: { repo: target.repo, number: target.number } });
+    chats.push(created);
+    transcripts[created.id] = [{ type: "productor_user", text: `Brief me on pull request #${target.number}…`, attachments: [] }];
+    inbox[at] = { ...target, chatId: created.id, brief: "running", read: true };
+    statuses[created.id] = "running";
+    setTimeout(() => {
+      for (const event of [
+        assistant([{ type: "text", text: "Here is the brief.\n\n```productor-brief\n" + JSON.stringify({ ...BRIEF, number: target.number, title: target.title }, null, 1) + "\n```" }]),
+        result(140_000),
+      ]) {
+        transcripts[created.id].push(event);
+        emit("agent-event", { chatId: created.id, event });
+      }
+      statuses[created.id] = "idle";
+      emit("chat-status", { chatId: created.id, status: "idle" });
+      const now = inbox.findIndex((i) => i.id === itemId);
+      inbox[now] = { ...inbox[now], brief: "ready", summary: BRIEF.gist, read: false };
+      emit("inbox-changed", { notify: [] });
+    }, 1500);
     return created.id;
   },
   triage_inbox: ({ again }) => {

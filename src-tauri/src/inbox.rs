@@ -65,6 +65,8 @@ fn item_from(pr: &Value) -> Option<InboxItem> {
         teams: pr["teams"].as_array().map(|t| t.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default(),
         dismissed: false,
         triage: None,
+        brief: String::new(),
+        slack: Vec::new(),
     })
 }
 
@@ -76,13 +78,27 @@ fn item_from(pr: &Value) -> Option<InboxItem> {
 /// stands, and are forgotten with it, so a later re-request shows up afresh.
 fn reconcile(inbox: &mut Vec<InboxItem>, requested: &[Value]) -> Vec<InboxItem> {
     let current: Vec<InboxItem> = requested.iter().filter_map(item_from).collect();
+    // Someone asking in Slack keeps it here after GitHub stops listing it;
+    // the Slack check removes it once that ask is settled too.
     inbox.retain(|item| {
-        item.kind != REVIEW_REQUEST || item.chat_id.is_some() || current.iter().any(|c| c.key == item.key)
+        item.kind != REVIEW_REQUEST
+            || item.chat_id.is_some()
+            || !item.slack.is_empty()
+            || current.iter().any(|c| c.key == item.key)
     });
+    for item in inbox.iter_mut().filter(|i| i.kind == REVIEW_REQUEST && i.source.is_empty()) {
+        if !item.slack.is_empty() && !current.iter().any(|c| c.key == item.key) {
+            item.source = "slack".into();
+        }
+    }
     let mut added = Vec::new();
     for fresh in current {
         match inbox.iter_mut().find(|item| item.key == fresh.key) {
             Some(existing) => {
+                // GitHub lists it now, whatever brought it in first.
+                if existing.source == "slack" {
+                    existing.source = String::new();
+                }
                 existing.title = fresh.title;
                 existing.direct = fresh.direct;
                 existing.teams = fresh.teams;
@@ -246,17 +262,96 @@ fn summarise(reply: &str) -> String {
 /// Starts an agent reviewing the pull request behind an inbox item, in a
 /// read-only chat. Returns the chat's id.
 pub async fn start_review<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Result<String, String> {
-    let state = app.state::<AppState>();
-    let (item, repos) = {
-        let store = state.store.lock().unwrap();
-        let item = store.data.inbox.iter().find(|i| i.id == item_id).cloned().ok_or("That item is no longer in the inbox.")?;
-        (item, store.data.repos.clone())
+    let item = item(app, item_id)?;
+    // A chat that has only briefed the user goes on to review in place,
+    // with what it has already read.
+    let (chat_id, briefed) = match (&item.chat_id, item.status.as_str()) {
+        (Some(chat_id), "new") => {
+            if item.brief == "running" {
+                return Err("The brief is still being written. Review it once it is done.".into());
+            }
+            (chat_id.clone(), true)
+        }
+        (Some(chat_id), _) => return Ok(chat_id.clone()),
+        (None, _) => (open_chat(app, &item, "Review").await?, false),
     };
+    let updated = {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let stored = store.data.inbox.iter_mut().find(|i| i.id == item_id).ok_or("That item is no longer in the inbox.")?;
+        stored.chat_id = Some(chat_id.clone());
+        stored.status = "running".into();
+        stored.read = true;
+        let updated = stored.clone();
+        if let Some(chat) = store.chat_mut(&chat_id) {
+            chat.title = Some(format!("Review #{} {}", updated.number, updated.title).chars().take(80).collect());
+        }
+        store.save()?;
+        updated
+    };
+    let _ = app.emit("inbox-changed", json!({ "notify": [] }));
+
+    let settings = app.state::<AppState>().store.lock().unwrap().data.settings.clone();
+    // A chat that wrote the brief was given the context with it.
+    let context = if briefed { String::new() } else { context_for(&updated).await };
+    let subject = crate::reviews::Subject::Pr { repo: &updated.repo, number: updated.number, title: &updated.title, url: &updated.url, context: &context };
+    let mut prompt = crate::reviews::prompt(&subject, &settings);
+    if briefed {
+        prompt = format!("{}\n\n{prompt}", crate::brief::REVIEW_AFTER_BRIEF);
+    }
+    if let Err(e) = agent::send_message(app, &chat_id, &prompt) {
+        finish(app, &chat_id, "failed", Some(e.clone()));
+        return Err(e);
+    }
+    Ok(chat_id)
+}
+
+/// Has an agent brief the user on the pull request behind an inbox item:
+/// what it changes and where the risks are, so they can review it without
+/// reading the code. The chat stays open for questions, and reviewing the
+/// item later carries on in it.
+pub async fn start_brief<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Result<String, String> {
+    let item = item(app, item_id)?;
     if let Some(chat_id) = item.chat_id {
         return Ok(chat_id);
     }
+    if item.number == 0 {
+        return Err("This review was started from a link, so there is no single pull request to brief.".into());
+    }
+    let chat_id = open_chat(app, &item, "Brief").await?;
+    let updated = {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let stored = store.data.inbox.iter_mut().find(|i| i.id == item_id).ok_or("That item is no longer in the inbox.")?;
+        stored.chat_id = Some(chat_id.clone());
+        stored.brief = "running".into();
+        stored.read = true;
+        let updated = stored.clone();
+        store.save()?;
+        updated
+    };
+    let _ = app.emit("inbox-changed", json!({ "notify": [] }));
+    let context = context_for(&updated).await;
+    let prompt = crate::brief::prompt(&updated.repo, updated.number, &updated.title, &updated.url, &context);
+    if let Err(e) = agent::send_message(app, &chat_id, &prompt) {
+        finish_brief(app, &chat_id, false);
+        return Err(e);
+    }
+    Ok(chat_id)
+}
 
-    // The agent needs the code to review against, so the repository has to
+fn item<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Result<InboxItem, String> {
+    let state = app.state::<AppState>();
+    let store = state.store.lock().unwrap();
+    store.data.inbox.iter().find(|i| i.id == item_id).cloned().ok_or_else(|| "That item is no longer in the inbox.".into())
+}
+
+/// A read-only chat on an inbox item's pull request, on the agent the user
+/// reviews with. `purpose` begins its title.
+async fn open_chat<R: Runtime>(app: &AppHandle<R>, item: &InboxItem, purpose: &str) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let repos = state.store.lock().unwrap().data.repos.clone();
+    // The agent needs the code to read it against, so the repository has to
     // be one Productor has a copy of.
     let mut repo_id = None;
     for repo in &repos {
@@ -266,48 +361,71 @@ pub async fn start_review<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Resu
             break;
         }
     }
-    let repo_id = repo_id.ok_or(format!("Add {} to Productor to have an agent review it here.", item.repo))?;
+    let repo_id = repo_id.ok_or(format!("Add {} to Productor to have an agent read it here.", item.repo))?;
 
     let mut chat = make_quick_chat(app, &repo_id).await?;
     crate::reviews::assign_reviewer(&mut chat, &state.store.lock().unwrap().data.settings);
-    chat.title = Some(format!("Review #{} {}", item.number, item.title).chars().take(80).collect());
+    chat.title = Some(format!("{purpose} #{} {}", item.number, item.title).chars().take(80).collect());
     chat.inbox_id = Some(item.id.clone());
     chat.linked_pr = Some(LinkedPr { repo: item.repo.clone(), number: item.number });
-    let updated = {
-        let mut store = state.store.lock().unwrap();
-        if let Some(stored) = store.chat_mut(&chat.id) {
-            *stored = chat.clone();
-        }
-        let stored = store.data.inbox.iter_mut().find(|i| i.id == item_id).ok_or("That item is no longer in the inbox.")?;
-        stored.chat_id = Some(chat.id.clone());
-        stored.status = "running".into();
-        stored.read = true;
-        let updated = stored.clone();
-        store.save()?;
-        updated
-    };
-    let _ = app.emit("inbox-changed", json!({ "notify": [] }));
+    let mut store = state.store.lock().unwrap();
+    if let Some(stored) = store.chat_mut(&chat.id) {
+        *stored = chat.clone();
+    }
+    store.save()?;
+    Ok(chat.id)
+}
 
-    let settings = state.store.lock().unwrap().data.settings.clone();
-    // Which of its files are the user's, so a review asked of them for a
-    // small part of a bigger change can keep to that part; and what has
-    // already been said on it, so the review builds on that.
+/// Which of a pull request's files are the user's, so a review asked of them
+/// for a small part of a bigger change can keep to that part; and what has
+/// already been said on it, so the agent builds on that.
+/// Who asked for the review in Slack and what they said, for the agent.
+pub(crate) fn slack_note(item: &InboxItem) -> Option<String> {
+    if item.slack.is_empty() {
+        return None;
+    }
+    let asks: Vec<String> = item
+        .slack
+        .iter()
+        .map(|a| format!("- {} in #{}: \"{}\"", a.author, a.channel, a.text.replace('\n', " ")))
+        .collect();
+    Some(format!("People asked for this review in Slack:\n{}", asks.join("\n")))
+}
+
+async fn context_for(item: &InboxItem) -> String {
     let (ownership, discussion) = tokio::join!(
-        crate::ownership::for_pr(&updated.repo, updated.number),
-        crate::discussion::for_pr(&updated.repo, updated.number),
+        crate::ownership::for_pr(&item.repo, item.number),
+        crate::discussion::for_pr(&item.repo, item.number),
     );
-    let context = [ownership.map(|o| o.review_note()), discussion.map(|d| d.review_note())]
+    [slack_note(item), ownership.map(|o| o.review_note()), discussion.map(|d| d.review_note())]
         .into_iter()
         .flatten()
         .filter(|note| !note.is_empty())
         .collect::<Vec<_>>()
-        .join("\n\n");
-    let subject = crate::reviews::Subject::Pr { repo: &updated.repo, number: updated.number, title: &updated.title, url: &updated.url, context: &context };
-    if let Err(e) = agent::send_message(app, &chat.id, &crate::reviews::prompt(&subject, &settings)) {
-        finish(app, &chat.id, "failed", Some(e.clone()));
-        return Err(e);
-    }
-    Ok(chat.id)
+        .join("\n\n")
+}
+
+/// Marks a brief written (or failed), and says so in the inbox.
+fn finish_brief<R: Runtime>(app: &AppHandle<R>, chat_id: &str, ok: bool) {
+    let state = app.state::<AppState>();
+    let item = {
+        let mut store = state.store.lock().unwrap();
+        let reply = last_reply(&store.read_events(chat_id));
+        let Some(item) = store.data.inbox.iter_mut().find(|i| i.chat_id.as_deref() == Some(chat_id) && i.brief == "running")
+        else {
+            return;
+        };
+        let written = ok && crate::brief::has_brief(&reply);
+        item.brief = if written { "ready" } else { "failed" }.into();
+        if let Some(gist) = crate::brief::gist(&reply) {
+            item.summary = gist.chars().take(600).collect();
+        }
+        item.read = false;
+        let item = item.clone();
+        let _ = store.save();
+        item
+    };
+    let _ = app.emit("inbox-changed", json!({ "notify": [item] }));
 }
 
 /// Text of the last thing the agent said in a chat.
@@ -373,6 +491,8 @@ fn name_link_review(item: &mut InboxItem, reviews: &[Value]) {
 /// Called when any chat finishes a turn; completes the inbox item if the
 /// chat was its review. Later turns in the same chat change nothing.
 pub fn on_turn_finished<R: Runtime>(app: &AppHandle<R>, chat_id: &str, result: &Value) {
+    let failed = result["subtype"] == "error_during_execution" || result["is_error"] == true;
+    finish_brief(app, chat_id, !failed);
     if result["subtype"] == "error_during_execution" {
         finish(app, chat_id, "failed", Some("Stopped before it finished.".into()));
     } else if result["is_error"] == true {
