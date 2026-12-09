@@ -460,6 +460,11 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
     { name: "Codex", ok: true, detail: "Logged in using ChatGPT", fix: "" },
     { name: "GitHub CLI", ok: false, detail: "You are not logged into any GitHub hosts.", fix: "Needed for the inbox and pull requests: install gh and run `gh auth login`." },
   ],
+  agent_worktrees: () => [
+    { path: "/Users/you/productor/workspaces/posthog/havana/.claude/worktrees/agent-a29741f6", repo: "/repo", workspaceId: workspaces[0]?.id ?? null, branch: "feat/batch-execution", kb: 4_300_000, changed: 0, untracked: 0, unpushed: 0, inUse: false, safe: true, touched: Date.now() - 86_400_000 },
+    { path: "/Users/you/productor/workspaces/posthog/havana-sql", repo: "/repo", workspaceId: workspaces[0]?.id ?? null, branch: "fix/shared-subquery", kb: 8_600_000, changed: 3, untracked: 1, unpushed: 2, inUse: false, safe: false, touched: Date.now() - 3_600_000 },
+  ],
+  remove_worktrees: () => new Promise((done) => setTimeout(() => done([]), 800)),
   storage: () => [
     { workspaceId: "w1", name: "havana", path: "/Users/dev/productor/workspaces/havana", kb: 7_024_000 },
     { workspaceId: null, name: "atlas (shared read-only checkout)", path: "/Users/dev/productor/quick/atlas", kb: 6_900_000 },

@@ -19,6 +19,7 @@ import type {
   SearchHit,
   Settings,
   ClaudeAccount,
+  AgentWorktree,
   Thread,
   Verdict,
   StorageEntry,
@@ -126,6 +127,8 @@ export const api = {
     invoke<void>("set_auto_push", { workspaceId, enabled }),
   health: () => invoke<HealthCheck[]>("health"),
   storage: () => invoke<StorageEntry[]>("storage"),
+  agentWorktrees: () => invoke<AgentWorktree[]>("agent_worktrees"),
+  removeWorktrees: (worktrees: { repo: string; path: string }[]) => invoke<string[]>("remove_worktrees", { worktrees }),
   mcpServers: () => invoke<McpServer[]>("mcp_servers"),
   /** Connects to every server, so it takes several seconds. */
   mcpCheck: () => invoke<McpStatus[]>("mcp_check"),

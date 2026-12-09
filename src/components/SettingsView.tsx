@@ -1,8 +1,9 @@
 import { getVersion } from "@tauri-apps/api/app";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
-import { AGENT_NAMES, type AgentKind, type ClaudeAccount, type HealthCheck, type Repo, type StorageEntry } from "../types";
+import { AGENT_NAMES, type AgentKind, type AgentWorktree, type ClaudeAccount, type HealthCheck, type Repo, type StorageEntry } from "../types";
 import { useUi, type Theme } from "../ui";
 import { checkForUpdates } from "../updates";
 import { McpSettings } from "./McpSettings";
@@ -159,19 +160,56 @@ function Updates() {
   );
 }
 
+/** What stands between a worktree and removing it without a second thought. */
+function worktreeState(wt: AgentWorktree): string {
+  if (wt.inUse) return "its workspace's agent is at work";
+  const parts = [
+    wt.changed > 0 && `${wt.changed} changed file${wt.changed === 1 ? "" : "s"}`,
+    wt.untracked > 0 && `${wt.untracked} new file${wt.untracked === 1 ? "" : "s"}`,
+    wt.unpushed === null ? "couldn't tell if pushed" : wt.unpushed > 0 && `${wt.unpushed} commit${wt.unpushed === 1 ? "" : "s"} not pushed`,
+  ].filter(Boolean);
+  return parts.length ? parts.join(", ") : "nothing unsaved";
+}
+
 /** Disk used by each workspace, largest first, with a way to free it. */
 function Storage() {
   const [entries, setEntries] = useState<StorageEntry[] | null>(null);
+  const [worktrees, setWorktrees] = useState<AgentWorktree[] | null>(null);
   const [measuring, setMeasuring] = useState(false);
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [kept, setKept] = useState<string[]>([]);
+  const workspaces = useStore((s) => s.workspaces);
   const { archiveWorkspace, reportError } = useStore.getState();
   const measure = () => {
     setMeasuring(true);
-    api
-      .storage()
-      .then(setEntries, reportError)
+    Promise.all([api.storage().then(setEntries), api.agentWorktrees().then(setWorktrees)])
+      .catch(reportError)
       .finally(() => setMeasuring(false));
   };
+  const remove = async (list: AgentWorktree[], what: string) => {
+    const risky = list.filter((wt) => !wt.safe);
+    if (risky.length > 0) {
+      const ok = await confirm(
+        `${risky.map((wt) => `${wt.path.split("/").pop()}: ${worktreeState(wt)}`).join("\n")}\n\n` +
+          "Changes that aren't committed will be kept in git under refs/productor/removed/, and commits stay on their branch.",
+        { title: "Remove this worktree?", kind: "warning", okLabel: "Remove" },
+      );
+      if (!ok) return;
+    }
+    setRemoving(what);
+    try {
+      const refs = await api.removeWorktrees(list.map(({ repo, path }) => ({ repo, path })));
+      setKept((k) => [...k, ...refs]);
+      setWorktrees((wts) => wts?.filter((wt) => !list.some((gone) => wt.path === gone.path || wt.path.startsWith(gone.path + "/"))) ?? null);
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setRemoving(null);
+    }
+  };
   const total = entries?.reduce((sum, e) => sum + e.kb, 0) ?? 0;
+  const safe = worktrees?.filter((wt) => wt.safe) ?? [];
+  const roomName = (id: string | null) => workspaces.find((w) => w.id === id)?.name;
   return (
     <section className="form">
       <h2>Storage</h2>
@@ -204,9 +242,54 @@ function Storage() {
           ))}
         </ul>
       )}
+      {worktrees && worktrees.length > 0 && (
+        <>
+          <h3>Worktrees agents made</h3>
+          <span className="hint">
+            Agents make these for subagents and side branches, and each installs its dependencies afresh. Their
+            workspace&apos;s size above includes the ones inside it. Removing one keeps its branch, and any changes
+            that aren&apos;t committed are saved in git first.
+          </span>
+          <ul className="member-list">
+            {worktrees.map((wt) => (
+              <li key={wt.path} className="automation">
+                <span className="automation-text">
+                  <span className="member-name">{wt.branch}</span>
+                  <span className="member-detail">
+                    {roomName(wt.workspaceId) ? `from ${roomName(wt.workspaceId)} · ` : ""}
+                    {worktreeState(wt)} · {wt.path.split("/workspaces/").pop()}
+                  </span>
+                </span>
+                <strong className="storage-size">{size(wt.kb)}</strong>
+                <button
+                  className="button small"
+                  disabled={wt.inUse || removing !== null}
+                  title={wt.inUse ? "Wait for the agent to finish" : undefined}
+                  onClick={() => remove([wt], wt.path)}
+                >
+                  {removing === wt.path ? "Removing…" : "Remove"}
+                </button>
+              </li>
+            ))}
+          </ul>
+          {kept.length > 0 && (
+            <span className="hint">
+              Changes kept in git as <code>{kept.join(", ")}</code>.
+            </span>
+          )}
+        </>
+      )}
+      {worktrees && worktrees.length === 0 && <span className="hint">No worktrees made by agents.</span>}
       <div className="form-actions">
         {entries && <span className="hint">{size(total)} in total</span>}
         <span className="spacer" />
+        {safe.length > 0 && (
+          <button className="button small" disabled={removing !== null} onClick={() => remove(safe, "safe")}>
+            {removing === "safe"
+              ? "Removing…"
+              : `Remove ${safe.length} safe worktree${safe.length === 1 ? "" : "s"} (${size(safe.reduce((n, wt) => n + wt.kb, 0))})`}
+          </button>
+        )}
         <button className="button small" disabled={measuring} onClick={measure}>
           {measuring ? "Measuring…" : entries ? "Measure again" : "Measure"}
         </button>

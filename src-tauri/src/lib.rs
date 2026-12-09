@@ -20,6 +20,7 @@ mod pr;
 mod store;
 mod terminal;
 mod triage;
+mod worktrees;
 
 use agent::Agents;
 use serde_json::{json, Value};
@@ -1043,6 +1044,75 @@ async fn storage(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
     Ok(sizes)
 }
 
+/// The repositories and live workspaces worktrees are looked for among.
+fn worktree_context(state: &AppState) -> (Vec<PathBuf>, Vec<(String, PathBuf)>) {
+    let store = state.store.lock().unwrap();
+    let repos = store.data.repos.iter().map(|r| PathBuf::from(&r.path)).collect();
+    let rooms = store.data.workspaces.iter().filter(|w| !w.archived).map(|w| (w.id.clone(), PathBuf::from(&w.path))).collect();
+    (repos, rooms)
+}
+
+/// Whether any of a workspace's agents is at work.
+fn workspace_busy(app: &AppHandle, workspace_id: &str) -> bool {
+    let chats: Vec<String> = app
+        .state::<AppState>()
+        .store
+        .lock()
+        .unwrap()
+        .data
+        .chats
+        .iter()
+        .filter(|c| c.workspace_id.as_deref() == Some(workspace_id))
+        .map(|c| c.id.clone())
+        .collect();
+    chats.iter().any(|id| agent::is_busy(app, id))
+}
+
+/// The worktrees agents made for themselves, with their size and whether
+/// they can go without losing anything. Slow: it measures each one.
+#[tauri::command]
+async fn agent_worktrees(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    let (repos, rooms) = worktree_context(&state);
+    let busy = |id: &str| workspace_busy(&app, id);
+    let found = worktrees::find(&repos, &rooms, &productor_dir()?, &busy).await;
+    // One that holds another with unsaved work is not safe to remove either.
+    let unsafe_paths: Vec<PathBuf> = found.iter().filter(|e| !e.safe()).map(|e| PathBuf::from(&e.path)).collect();
+    Ok(found
+        .into_iter()
+        .map(|extra| {
+            let holds_unsafe = unsafe_paths.iter().any(|p| p.starts_with(&extra.path) && p != Path::new(&extra.path));
+            let safe = extra.safe() && !holds_unsafe;
+            let mut value = serde_json::to_value(extra).unwrap_or(Value::Null);
+            value["safe"] = json!(safe);
+            value
+        })
+        .collect())
+}
+
+/// Removes worktrees agents made, each `{ repo, path }`. Uncommitted
+/// changes are kept under refs; returns those refs.
+#[tauri::command]
+async fn remove_worktrees(app: AppHandle, state: State<'_, AppState>, worktrees: Vec<Value>) -> Result<Vec<String>, String> {
+    let (_, rooms) = worktree_context(&state);
+    let mut kept = Vec::new();
+    for wt in worktrees {
+        let (Some(repo), Some(path)) = (wt["repo"].as_str(), wt["path"].as_str()) else { continue };
+        let path = Path::new(path);
+        // Gone with one it was inside.
+        if !path.exists() {
+            continue;
+        }
+        if !path.starts_with(productor_dir()?) || rooms.iter().any(|(_, room)| room == path) {
+            return Err(format!("{} is not a worktree an agent made.", path.display()));
+        }
+        if worktrees::owner(path, &rooms).is_some_and(|id| workspace_busy(&app, id)) {
+            return Err(format!("An agent is at work in the workspace {} came from; try again when it has finished.", path.display()));
+        }
+        kept.extend(worktrees::remove(Path::new(repo), path).await?);
+    }
+    Ok(kept)
+}
+
 /// Re-reads a workspace's pull request from GitHub now.
 #[tauri::command]
 async fn refresh_pr(app: AppHandle, workspace_id: String) -> Result<(), String> {
@@ -1235,6 +1305,18 @@ async fn archive_workspace(state: State<'_, AppState>, workspace_id: String) -> 
             // Keep the working tree as it stands, uncommitted work included,
             // so the workspace can be restored exactly.
             let _ = git::snapshot(Path::new(&workspace.path), &archive_ref(&workspace_id)).await;
+            // Worktrees its agents made go with it: those inside it would be
+            // deleted along with it, so their changes are kept first, and
+            // those beside it go if nothing would be lost.
+            let (repos, rooms) = worktree_context(&state);
+            if let Ok(within) = productor_dir() {
+                for extra in worktrees::find(&repos, &rooms, &within, &|_: &str| false).await {
+                    let inside = Path::new(&extra.path).starts_with(&workspace.path);
+                    if extra.workspace_id.as_deref() == Some(workspace_id.as_str()) && (inside || extra.safe()) {
+                        let _ = worktrees::remove(Path::new(&extra.repo), Path::new(&extra.path)).await;
+                    }
+                }
+            }
             git::git(Path::new(&repo_path), &["worktree", "remove", "--force", &workspace.path]).await?;
         } else {
             let _ = git::git(Path::new(&repo_path), &["worktree", "prune"]).await;
@@ -1703,6 +1785,8 @@ pub fn run() {
             agent_defaults,
             antigravity_models,
             claude_models,
+            agent_worktrees,
+            remove_worktrees,
             claude_account,
             claude_login,
             claude_logout,

@@ -330,6 +330,26 @@ export interface HealthCheck {
   fix: string;
 }
 
+/** A git worktree an agent made for itself, inside or beside a workspace. */
+export interface AgentWorktree {
+  path: string;
+  repo: string;
+  /** The workspace it came from, when that can be told. */
+  workspaceId: string | null;
+  /** The branch checked out, or the commit. */
+  branch: string;
+  kb: number;
+  changed: number;
+  untracked: number;
+  /** Commits on no remote branch; null when that couldn't be told. */
+  unpushed: number | null;
+  /** One of its workspace's agents is at work. */
+  inUse: boolean;
+  /** Removing it loses nothing and disturbs no one. */
+  safe: boolean;
+  touched: number;
+}
+
 export interface StorageEntry {
   /** Null for a shared checkout that belongs to no workspace. */
   workspaceId: string | null;
