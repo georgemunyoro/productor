@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { ChatView } from "./components/ChatView";
+import { ColumnResizer } from "./components/ColumnResizer";
 import { CommandPalette } from "./components/CommandPalette";
 import { ReviewDialog } from "./components/ReviewDialog";
 import { GroupView } from "./components/GroupView";
@@ -45,19 +46,22 @@ export default function App() {
     <div className={"app" + (sidebarOpen ? "" : " sidebar-hidden")}>
       {sidebarOpen && <Sidebar />}
       <main className="main">
-        {view === "inbox" ? (
-          inboxTab === "mine" ? (
-            <MyPullRequestsView />
+        <div className="view">
+          {view === "inbox" ? (
+            inboxTab === "mine" ? (
+              <MyPullRequestsView />
+            ) : (
+              <InboxView />
+            )
+          ) : view === "settings" ? (
+            <SettingsView />
+          ) : groupSelected ? (
+            <GroupView />
           ) : (
-            <InboxView />
-          )
-        ) : view === "settings" ? (
-          <SettingsView />
-        ) : groupSelected ? (
-          <GroupView />
-        ) : (
-          <ChatView />
-        )}
+            <ChatView />
+          )}
+          <ColumnResizer />
+        </div>
         <RightPanel />
       </main>
       <CommandPalette />

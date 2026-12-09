@@ -941,6 +941,46 @@ a {
   display: flex;
 }
 
+/* The view between the sidebar and the side panel, with the handles that
+   size its centred content column. */
+.view {
+  flex: 1;
+  min-width: 300px;
+  display: flex;
+  position: relative;
+}
+
+.column-resizer {
+  position: absolute;
+  top: var(--titlebar-h);
+  bottom: 0;
+  width: 7px;
+  z-index: 2;
+  cursor: col-resize;
+  border-radius: 4px;
+  transition: background 0.15s;
+}
+
+/* On the column's edges, or the view's when the column fills it. */
+.column-resizer.left {
+  left: max(0px, calc(50% - var(--transcript-max) / 2 - 4px));
+}
+
+.column-resizer.right {
+  right: max(0px, calc(50% - var(--transcript-max) / 2 - 4px));
+}
+
+.column-resizer:hover,
+.column-resizer:active {
+  background: var(--grad-primary);
+  opacity: 0.5;
+}
+
+body.resizing-column {
+  cursor: col-resize;
+  user-select: none;
+}
+
 .empty {
   flex: 1;
   display: flex;
@@ -1153,6 +1193,9 @@ a {
 
 .prose th,
 .prose td {
+  /* "anywhere" lets a table squeeze a column down to one letter a line;
+     break-word only breaks a word that cannot fit any other way. */
+  overflow-wrap: break-word;
   padding: 4px 10px;
   border: 1px solid var(--border);
   text-align: left;

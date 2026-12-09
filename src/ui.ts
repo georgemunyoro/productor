@@ -3,6 +3,8 @@ import type { Attachment, SlashCommand } from "./types";
 
 export type Theme = "system" | "light" | "dark";
 
+export type ColumnWidth = number | "full" | null;
+
 export interface QueuedMessage {
   text: string;
   attachments: Attachment[];
@@ -20,6 +22,9 @@ interface UiStore {
   /** Slash commands the agent last reported. */
   commands: SlashCommand[];
   theme: Theme;
+  /** How wide the content column is, in pixels; "full" fills the window
+   * and null is the default. */
+  columnWidth: ColumnWidth;
   paletteOpen: boolean;
   /** The box for starting a review from pasted links. */
   reviewOpen: boolean;
@@ -35,6 +40,7 @@ interface UiStore {
   markRead: (chatId: string) => void;
   setCommands: (commands: SlashCommand[]) => void;
   setTheme: (theme: Theme) => void;
+  setColumnWidth: (width: ColumnWidth) => void;
   setPaletteOpen: (open: boolean) => void;
   setReviewOpen: (open: boolean) => void;
   setFindOpen: (open: boolean) => void;
@@ -65,9 +71,19 @@ function applyTheme(theme: Theme) {
   else document.documentElement.dataset.theme = theme;
 }
 
+/** Sets the width every view's content column takes. */
+function applyColumnWidth(width: ColumnWidth) {
+  if (typeof document === "undefined") return;
+  const style = document.documentElement.style;
+  if (width === null) style.removeProperty("--transcript-max");
+  else style.setProperty("--transcript-max", width === "full" ? "100%" : `${width}px`);
+}
+
 export const useUi = create<UiStore>((set, get) => {
   const theme = saved<Theme>("theme", "system");
   applyTheme(theme);
+  const columnWidth = saved<ColumnWidth>("columnWidth", null);
+  applyColumnWidth(columnWidth);
   return {
     drafts: saved("drafts", {}),
     attachments: {},
@@ -75,6 +91,7 @@ export const useUi = create<UiStore>((set, get) => {
     unread: saved("unread", {}),
     commands: [],
     theme,
+    columnWidth,
     paletteOpen: false,
     reviewOpen: false,
     findOpen: false,
@@ -125,6 +142,12 @@ export const useUi = create<UiStore>((set, get) => {
       save("theme", theme);
       applyTheme(theme);
       set({ theme });
+    },
+
+    setColumnWidth: (columnWidth) => {
+      save("columnWidth", columnWidth);
+      applyColumnWidth(columnWidth);
+      set({ columnWidth });
     },
 
     setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
