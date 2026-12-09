@@ -457,6 +457,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, chat_id: &str) -> Result<mpsc::Unbo
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::account::apply(&mut cmd);
     // Run this way, Claude Code bills an API key in the environment in
     // preference to the user's subscription login. Productor runs on the
     // subscription however it was launched, unless told otherwise, so a key

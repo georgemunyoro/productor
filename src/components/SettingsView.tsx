@@ -2,11 +2,11 @@ import { getVersion } from "@tauri-apps/api/app";
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
-import { AGENT_NAMES, type AgentKind, type HealthCheck, type Repo, type StorageEntry } from "../types";
+import { AGENT_NAMES, type AgentKind, type ClaudeAccount, type HealthCheck, type Repo, type StorageEntry } from "../types";
 import { useUi, type Theme } from "../ui";
 import { checkForUpdates } from "../updates";
 import { McpSettings } from "./McpSettings";
-import { useModels } from "./ModelPicker";
+import { forgetClaudeModels, ModelOptions, useModels } from "./ModelPicker";
 import { SidebarToggle } from "./SidebarToggle";
 
 const SHORTCUTS: [string, string][] = [
@@ -215,6 +215,102 @@ function Storage() {
   );
 }
 
+/** Who Claude agents run as: the terminal's account, or one of Productor's own. */
+function ClaudeAccountSettings() {
+  const settings = useStore((s) => s.settings);
+  const { setSettings } = useStore.getState();
+  const [account, setAccount] = useState<ClaudeAccount | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const read = () => {
+    setAccount(null);
+    api.claudeAccount().then(setAccount, (e) => setError(String(e)));
+  };
+  useEffect(read, [settings.separateClaudeAccount, settings.useApiKey]);
+
+  const act = async (what: string, call: () => Promise<unknown>) => {
+    setBusy(what);
+    setError(null);
+    try {
+      await call();
+      forgetClaudeModels();
+      read();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const choose = (separate: boolean) =>
+    act("switch", () => setSettings({ ...settings, separateClaudeAccount: separate }));
+
+  const status = account?.status;
+  const who = !status
+    ? "Checking…"
+    : status.loggedIn
+      ? status.method === "api_key"
+        ? `An API key from ${status.apiKeySource ?? "the environment"}`
+        : [status.email, status.org && !status.org.endsWith("'s Organization") ? status.org : null, status.plan && `${status.plan} plan`]
+            .filter(Boolean)
+            .join(" · ") || "Signed in"
+      : "Not signed in";
+
+  return (
+    <section className="form">
+      <h2>Claude account</h2>
+      <label className="check">
+        <input type="radio" name="claude-account" checked={!settings.separateClaudeAccount} disabled={busy !== null} onChange={() => choose(false)} />
+        The same account as <code>claude</code> in my terminal
+      </label>
+      <label className="check">
+        <input type="radio" name="claude-account" checked={settings.separateClaudeAccount} disabled={busy !== null} onChange={() => choose(true)} />
+        An account of Productor&apos;s own, such as a work account
+      </label>
+      <span className="hint">
+        {settings.separateClaudeAccount
+          ? "Your terminal stays on its own account. Settings, skills, plugins and chat history are shared with it; the sign-in, MCP servers and your organisation's policies are this account's own. Productor's terminals use this account too."
+          : "Agents run as whoever is signed in to Claude Code."}
+      </span>
+      <ul className="health">
+        <li>
+          <span className={`dot ${status?.loggedIn ? "done" : status ? "failed" : ""}`} aria-hidden />
+          <span className="health-text">
+            <strong>{who}</strong> {account && <span className="hint mono">{account.folder}</span>}
+          </span>
+        </li>
+      </ul>
+      {error && <p className="panel-error left">{error}</p>}
+      {settings.separateClaudeAccount && (
+        <div className="form-actions">
+          <button className="button small" disabled={busy !== null} onClick={() => act("login", () => api.claudeLogin(false))}>
+            {busy === "login" ? "Finish signing in in your browser…" : status?.loggedIn ? "Switch account…" : "Sign in…"}
+          </button>
+          <button className="button small" disabled={busy !== null} onClick={() => act("sso", () => api.claudeLogin(true))}>
+            {busy === "sso" ? "Finish signing in in your browser…" : "Sign in with SSO…"}
+          </button>
+          <span className="spacer" />
+          {status?.loggedIn && status.method !== "api_key" && (
+            <button className="button small" disabled={busy !== null} onClick={() => act("logout", api.claudeLogout)}>
+              Sign out
+            </button>
+          )}
+        </div>
+      )}
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={settings.useApiKey}
+          onChange={(e) => setSettings({ ...settings, useApiKey: e.target.checked })}
+        />
+        Let Claude use an API key from my shell environment
+      </label>
+      <span className="hint">
+        Off, Claude runs on the signed-in account even when ANTHROPIC_API_KEY is set. On, that key is billed instead.
+      </span>
+    </section>
+  );
+}
+
 export function SettingsView() {
   const settings = useStore((s) => s.settings);
   const repos = useStore((s) => s.repos);
@@ -249,20 +345,10 @@ export function SettingsView() {
             </label>
           </section>
 
+          <ClaudeAccountSettings />
+
           <section className="form">
             <h2>Agents</h2>
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={settings.useApiKey}
-                onChange={(e) => setSettings({ ...settings, useApiKey: e.target.checked })}
-              />
-              Let Claude use an API key from my shell environment
-            </label>
-            <span className="hint">
-              Off, Claude runs on your subscription login even when ANTHROPIC_API_KEY is set. On,
-              that key is billed instead.
-            </span>
             <span className="hint">
               The agent, model and fast mode are chosen in each chat's message box; new chats start
               with what you picked last.
@@ -406,11 +492,7 @@ function ReviewAgent() {
           onChange={(e) => setSettings({ ...settings, reviewModel: e.target.value })}
         >
           <option value="">Default model</option>
-          {models.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.label}
-            </option>
-          ))}
+          <ModelOptions models={models} />
           {settings.reviewModel && !known && <option value={settings.reviewModel}>{settings.reviewModel}</option>}
         </select>
       </span>

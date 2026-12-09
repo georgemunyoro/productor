@@ -110,6 +110,7 @@ pub async fn ask_model(prompt: &str, model: &str, use_api_key: bool, timeout: Du
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    crate::account::apply(&mut cmd);
     if !use_api_key {
         cmd.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN");
     }

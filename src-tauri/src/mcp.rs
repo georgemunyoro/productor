@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Where Claude Code keeps its configuration, if somewhere other than the
-/// home directory.
+/// home directory: Productor's own account, or wherever it was told to look.
 fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from)
+    crate::account::config_dir().or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from))
 }
 
 fn home() -> PathBuf {
@@ -48,9 +48,13 @@ async fn claude(args: &[&str], config_dir: Option<&Path>, limit: Duration) -> Re
     let mut command = tokio::process::Command::new("claude");
     // Away from any repository, so only servers that apply everywhere count.
     command.arg("mcp").args(args).current_dir(home()).stdin(Stdio::null()).kill_on_drop(true);
-    if let Some(dir) = config_dir {
-        command.env("CLAUDE_CONFIG_DIR", dir);
-    }
+    match config_dir {
+        Some(dir) => command.env("CLAUDE_CONFIG_DIR", dir),
+        None => {
+            crate::account::apply(&mut command);
+            &mut command
+        }
+    };
     let output = tokio::time::timeout(limit, command.output())
         .await
         .map_err(|_| "Claude Code did not answer in time.".to_string())?
@@ -154,16 +158,20 @@ fn plain(text: &str) -> String {
 /// waits there for the sign-in to finish; it insists on a terminal to do
 /// that, so it is given one nobody sees.
 pub async fn login(name: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || login_in_terminal(&name)).await.map_err(|e| e.to_string())?
+    let args = vec!["mcp".to_string(), "login".to_string(), name];
+    tokio::task::spawn_blocking(move || run_in_terminal(&args)).await.map_err(|e| e.to_string())?
 }
 
-fn login_in_terminal(name: &str) -> Result<(), String> {
+/// Runs a `claude` sign-in in a terminal nobody sees, since it insists on
+/// one, and waits up to five minutes for it to be finished in the browser.
+pub fn run_in_terminal(args: &[String]) -> Result<(), String> {
     let size = PtySize { rows: 24, cols: 200, pixel_width: 0, pixel_height: 0 };
     let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
     let mut command = CommandBuilder::new("claude");
-    command.args(["mcp", "login", name]);
+    command.args(args);
     command.cwd(home());
     command.env("TERM", "xterm-256color");
+    crate::account::apply_pty(&mut command);
     let mut child = pair.slave.spawn_command(command).map_err(|e| format!("Could not run claude: {e}"))?;
     drop(pair.slave);
 

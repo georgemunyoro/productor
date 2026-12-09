@@ -59,6 +59,7 @@ async fn run(prompt: &str, other_tools: &[String], use_api_key: bool) -> Result<
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    crate::account::apply(&mut cmd);
     if !other_tools.is_empty() {
         cmd.args(["--disallowedTools", &other_tools.join(",")]);
     }

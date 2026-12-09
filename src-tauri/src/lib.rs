@@ -1,3 +1,4 @@
+mod account;
 mod agent;
 mod antigravity;
 mod brief;
@@ -383,10 +384,7 @@ async fn create_quick_chat(app: AppHandle, repo_id: String) -> Result<Chat, Stri
 
 /// Where Claude Code keeps the transcripts of sessions started in `cwd`.
 fn claude_project_dir(cwd: &Path) -> Option<PathBuf> {
-    let config = std::env::var("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|_| std::env::var("HOME").map(|home| PathBuf::from(home).join(".claude")))
-        .ok()?;
+    let config = account::claude_home();
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let encoded: String = cwd
         .to_string_lossy()
@@ -665,7 +663,7 @@ fn set_chat_options(app: AppHandle, state: State<AppState>, chat_id: String, mod
 #[tauri::command]
 fn agent_defaults() -> Value {
     let home = std::env::var("HOME").unwrap_or_default();
-    let claude: Value = std::fs::read_to_string(format!("{home}/.claude/settings.json"))
+    let claude: Value = std::fs::read_to_string(account::claude_home().join("settings.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(Value::Null);
@@ -941,6 +939,43 @@ fn antigravity_binary() -> String {
 #[tauri::command]
 async fn antigravity_models() -> Result<Vec<Value>, String> {
     Ok(antigravity::models().await?.into_iter().map(|(id, name)| json!({ "id": id, "label": name })).collect())
+}
+
+fn uses_api_key(state: &AppState) -> bool {
+    state.store.lock().unwrap().data.settings.use_api_key
+}
+
+/// The models the Claude account offers, for the model picker.
+#[tauri::command]
+async fn claude_models(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    account::models(uses_api_key(&state)).await
+}
+
+/// Who Claude agents run as, and where that account is kept.
+#[tauri::command]
+async fn claude_account(state: State<'_, AppState>) -> Result<Value, String> {
+    let status = account::status(uses_api_key(&state)).await?;
+    Ok(json!({
+        "separate": account::separate(),
+        "folder": account::claude_home().to_string_lossy(),
+        "status": status,
+    }))
+}
+
+/// Signs the account agents use in, in the browser; returns once that is
+/// finished. Idle agents start again on the new login.
+#[tauri::command]
+async fn claude_login(state: State<'_, AppState>, sso: bool) -> Result<(), String> {
+    account::login(sso).await?;
+    state.agents.reap_idle(std::time::Duration::ZERO);
+    Ok(())
+}
+
+#[tauri::command]
+async fn claude_logout(state: State<'_, AppState>) -> Result<(), String> {
+    account::logout().await?;
+    state.agents.reap_idle(std::time::Duration::ZERO);
+    Ok(())
 }
 
 /// The MCP servers in Claude Code's own configuration that the user can
@@ -1360,11 +1395,13 @@ fn set_settings(app: AppHandle, state: State<AppState>, settings: store::Setting
     // process starts; idle ones restart with the new ones on their next message.
     let old = &store.data.settings;
     let restart_agents = old.use_api_key != settings.use_api_key
+        || old.separate_claude_account != settings.separate_claude_account
         || old.review_rules != settings.review_rules
         || old.review_auto_post != settings.review_auto_post
         || old.voice != settings.voice;
     let turned_on_full_auto = settings.full_auto && !store.data.settings.full_auto;
     let slack_changed = old.slack_channels != settings.slack_channels;
+    account::set_separate(settings.separate_claude_account);
     store.data.settings = settings;
     store.data.settings.editor = store.data.settings.editor.trim().to_string();
     store.save()?;
@@ -1612,6 +1649,7 @@ pub fn run() {
             }
             let dir = app.path().app_data_dir()?;
             let mut store = Store::load(dir);
+            account::set_separate(store.data.settings.separate_claude_account);
             store.mark_interrupted();
             triage::forget_interrupted(&mut store.data.inbox);
             app.manage(AppState {
@@ -1664,6 +1702,10 @@ pub fn run() {
             discard_file,
             agent_defaults,
             antigravity_models,
+            claude_models,
+            claude_account,
+            claude_login,
+            claude_logout,
             mark_inbox_read,
             delete_inbox_item,
             start_review,

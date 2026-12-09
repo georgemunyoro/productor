@@ -47,6 +47,8 @@ impl Terminals {
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // `claude` typed here runs on the same account as Productor's agents.
+        crate::account::apply_pty(&mut cmd);
         for (name, value) in env {
             cmd.env(name, value);
         }

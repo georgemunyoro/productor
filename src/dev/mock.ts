@@ -295,7 +295,8 @@ let mcpServers: { name: string; config: Record<string, unknown> }[] = [
   { name: "sentry", config: { type: "http", url: "https://mcp.sentry.dev/mcp" } },
 ];
 
-let settings: Record<string, unknown> = { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "", reviewAgent: "", reviewModel: "", slackChannels: [] };
+let ownAccountSignedIn = false;
+let settings: Record<string, unknown> = { useApiKey: false, separateClaudeAccount: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "", reviewAgent: "", reviewModel: "", slackChannels: [] };
 
 const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
   set_settings: (args) => {
@@ -401,6 +402,33 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
     { id: "gemini-3.8-flash-medium", label: "Gemini 3.8 Flash (Medium)" },
     { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
   ],
+  claude_models: () => [
+    { id: "opus", label: "Opus 5.5", description: "For complex work and everyday tasks", more: false },
+    { id: "claude-fable-5-2", label: "Fable 5.2", description: "For your toughest challenges", more: false },
+    { id: "sonnet", label: "Sonnet 5.5", description: "Most efficient for simpler tasks", more: false },
+    { id: "haiku", label: "Haiku 5.5", description: "Fastest for quick answers", more: false },
+    { id: "claude-opus-4-8", label: "Opus 4.8", description: "Best for everyday, complex tasks", more: true },
+  ],
+  claude_account: () => {
+    const separate = Boolean(settings.separateClaudeAccount);
+    const loggedIn = !separate || ownAccountSignedIn;
+    return {
+      separate,
+      folder: separate ? "~/productor/claude" : "~/.claude",
+      status: {
+        loggedIn,
+        method: loggedIn ? "claude.ai" : "none",
+        email: loggedIn ? (separate ? "you@work.example" : "you@example.com") : null,
+        org: loggedIn ? (separate ? "Example Inc" : null) : null,
+        plan: loggedIn ? (separate ? "team" : "max") : null,
+        apiKeySource: null,
+      },
+    };
+  },
+  claude_login: () => new Promise((done) => setTimeout(() => done((ownAccountSignedIn = true) && undefined), 1500)),
+  claude_logout: () => {
+    ownAccountSignedIn = false;
+  },
   agent_defaults: () => ({ claudeModel: "opus", codexModel: "gpt-5", codexFast: true }),
   search_chats: ({ query }) => [{ chatId: "c1", who: "agent", snippet: `…the loop is fixed, with one test matching “${query}”…` }],
   send_message: ({ chatId, text }) => void reply(chatId as string, text as string),

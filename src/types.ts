@@ -194,9 +194,28 @@ export interface AgentDefaults {
   codexFast: boolean;
 }
 
+/** Who Claude agents run as, from `claude auth status`. */
+export interface ClaudeAccount {
+  /** Productor's own account rather than the terminal's. */
+  separate: boolean;
+  /** Claude Code's configuration folder for that account. */
+  folder: string;
+  status: {
+    loggedIn: boolean;
+    /** claude.ai, api_key, none… */
+    method: string | null;
+    email: string | null;
+    org: string | null;
+    plan: string | null;
+    apiKeySource: string | null;
+  };
+}
+
 export interface Settings {
   /** Bill an API key from the environment instead of the subscription login. */
   useApiKey: boolean;
+  /** Claude runs on an account of Productor's own, not the terminal's. */
+  separateClaudeAccount: boolean;
   /** Command that opens a folder in the user's editor. */
   editor: string;
   /** Start new workspaces as copy-on-write clones of an existing checkout. */

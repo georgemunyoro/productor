@@ -375,7 +375,7 @@ export const useStore = create<AppStore>((set, get) => {
     inbox: [],
     prs: {},
     agentDefaults: { claudeModel: null, codexModel: null, codexFast: false },
-    settings: { useApiKey: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "", reviewAgent: "", reviewModel: "", slackChannels: [] },
+    settings: { useApiKey: false, separateClaudeAccount: false, editor: "code", shareCheckouts: true, fullAuto: false, reviewRules: "", reviewAutoPost: false, voice: "", triageRules: "", reviewAgent: "", reviewModel: "", slackChannels: [] },
     problems: {},
     claudeFastRefused: null,
     selectedView: null,

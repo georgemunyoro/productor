@@ -18,6 +18,7 @@ import type {
   Repo,
   SearchHit,
   Settings,
+  ClaudeAccount,
   Thread,
   Verdict,
   StorageEntry,
@@ -74,6 +75,10 @@ export const api = {
   agentDefaults: () => invoke<AgentDefaults>("agent_defaults"),
   /** The models the user's Antigravity account offers. */
   antigravityModels: () => invoke<{ id: string; label: string }[]>("antigravity_models"),
+  claudeModels: () => invoke<{ id: string; label: string; description: string; more: boolean }[]>("claude_models"),
+  claudeAccount: () => invoke<ClaudeAccount>("claude_account"),
+  claudeLogin: (sso: boolean) => invoke<void>("claude_login", { sso }),
+  claudeLogout: () => invoke<void>("claude_logout"),
   markInboxRead: (itemId: string | null) => invoke<void>("mark_inbox_read", { itemId }),
   deleteInboxItem: (itemId: string) => invoke<void>("delete_inbox_item", { itemId }),
   startReview: (itemId: string) => invoke<string>("start_review", { itemId }),

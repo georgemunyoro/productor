@@ -3,43 +3,75 @@ import { api } from "../api";
 import { useStore } from "../store";
 import { AGENT_NAMES, type AgentKind, type Chat } from "../types";
 
-/** Model names each agent's CLI accepts as shorthand; others can be typed. */
-const MODELS: Record<AgentKind, { id: string; label: string }[]> = {
-  claude: [
-    { id: "fable", label: "Fable" },
-    { id: "opus", label: "Opus" },
-    { id: "sonnet", label: "Sonnet" },
-    { id: "haiku", label: "Haiku" },
-  ],
-  codex: [],
-  // Read from the user's account; see `useAntigravityModels`.
-  antigravity: [],
+type Model = { id: string; label: string; more?: boolean };
+
+/** Claude Code's shorthands, offered until the account's own list arrives
+ * or if it cannot be had; other names can be typed. */
+const CLAUDE_SHORTHANDS: Model[] = [
+  { id: "fable", label: "Fable" },
+  { id: "opus", label: "Opus" },
+  { id: "sonnet", label: "Sonnet" },
+  { id: "haiku", label: "Haiku" },
+];
+
+/** Claude's and Antigravity's models depend on the account, so each is
+ * asked for once, and again after the account changes. */
+const asked: Partial<Record<AgentKind, Promise<Model[]>>> = {};
+
+/** Forgets Claude's models, after the account it runs on has changed. */
+export function forgetClaudeModels() {
+  delete asked.claude;
+  window.dispatchEvent(new Event(CLAUDE_MODELS_CHANGED));
+}
+const CLAUDE_MODELS_CHANGED = "productor:claude-models";
+
+const FETCH: Partial<Record<AgentKind, () => Promise<Model[]>>> = {
+  claude: api.claudeModels,
+  antigravity: api.antigravityModels,
 };
 
-/** Antigravity's models depend on the user's plan, so they are asked for once. */
-let antigravityModels: Promise<{ id: string; label: string }[]> | null = null;
-
-/** The models offered for an agent: Claude's shorthands, or Antigravity's from the account. */
-export function useModels(agent: AgentKind) {
-  const antigravity = useAntigravityModels(agent === "antigravity");
-  return agent === "antigravity" ? antigravity : MODELS[agent];
-}
-
-function useAntigravityModels(wanted: boolean) {
-  const [models, setModels] = useState<{ id: string; label: string }[]>([]);
+/** The models offered for an agent, read from its account where it can say. */
+export function useModels(agent: AgentKind): Model[] {
+  const fallback = agent === "claude" ? CLAUDE_SHORTHANDS : [];
+  const [models, setModels] = useState<{ agent: AgentKind; list: Model[] } | null>(null);
+  const [asking, setAsking] = useState(0);
   useEffect(() => {
-    if (!wanted) return;
-    antigravityModels ??= api.antigravityModels().catch(() => {
-      antigravityModels = null;
+    const again = () => setAsking((n) => n + 1);
+    window.addEventListener(CLAUDE_MODELS_CHANGED, again);
+    return () => window.removeEventListener(CLAUDE_MODELS_CHANGED, again);
+  }, []);
+  useEffect(() => {
+    const fetch = FETCH[agent];
+    if (!fetch) return;
+    const promise = (asked[agent] ??= fetch().catch(() => {
+      delete asked[agent];
       return [];
-    });
+    }));
     let live = true;
-    void antigravityModels.then((list) => live && setModels(list));
+    void promise.then((list) => live && setModels({ agent, list }));
     return () => {
       live = false;
     };
-  }, [wanted]);
-  return models;
+  }, [agent, asking]);
+  const list = models?.agent === agent ? models.list : [];
+  return list.length > 0 ? list : fallback;
+}
+
+/** The options for a list of models, with the ones Claude Code tucks away
+ * as older or less used in a group of their own. */
+export function ModelOptions({ models }: { models: Model[] }) {
+  const more = models.filter((m) => m.more);
+  const option = (m: Model) => (
+    <option key={m.id} value={m.id}>
+      {m.label}
+    </option>
+  );
+  return (
+    <>
+      {models.filter((m) => !m.more).map(option)}
+      {more.length > 0 && <optgroup label="More models">{more.map(option)}</optgroup>}
+    </>
+  );
 }
 
 const CUSTOM = "__custom__";
@@ -58,8 +90,7 @@ export function ModelPicker(props: { chat: Chat; busy: boolean; onPickAgent?: (a
   const [typing, setTyping] = useState(false);
   const [custom, setCustom] = useState("");
 
-  const antigravity = useAntigravityModels(chat.agent === "antigravity");
-  const known = chat.agent === "antigravity" ? antigravity : MODELS[chat.agent];
+  const known = useModels(chat.agent);
   const defaultModel =
     chat.agent === "claude" ? defaults.claudeModel : chat.agent === "codex" ? defaults.codexModel : null;
   // With nothing chosen, the agent's own configuration decides the speed.
@@ -119,11 +150,7 @@ export function ModelPicker(props: { chat: Chat; busy: boolean; onPickAgent?: (a
           }}
         >
           <option value="">{defaultModel ? `Default (${defaultModel})` : "Default model"}</option>
-          {known.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.label}
-            </option>
-          ))}
+          <ModelOptions models={known} />
           {isCustom && <option value={chat.model!}>{chat.model}</option>}
           <option value={CUSTOM}>Other…</option>
         </select>

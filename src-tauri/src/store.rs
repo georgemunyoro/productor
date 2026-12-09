@@ -312,6 +312,9 @@ pub struct Settings {
     /// Let Claude Code bill an `ANTHROPIC_API_KEY` from the environment
     /// instead of the subscription login.
     pub use_api_key: bool,
+    /// Run Claude on an account of Productor's own instead of the one
+    /// `claude` uses in a terminal. See `account`.
+    pub separate_claude_account: bool,
     /// Command that opens a folder in the user's editor.
     pub editor: String,
     /// Start each new workspace as a copy-on-write clone of an existing
@@ -345,6 +348,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             use_api_key: false,
+            separate_claude_account: false,
             editor: "code".into(),
             share_checkouts: true,
             full_auto: false,
